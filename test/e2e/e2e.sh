@@ -59,6 +59,12 @@ run_db_tests() {
     echo "Running Postgres DB layer e2e tests..."
     local test_rc=0
     DB_URL="${DB_URL}" go test -v -count=1 -tags=e2e "${REPO}/test/e2e/db/..." || test_rc=$?
+    # Migration tests create and drop their own temporary databases on the
+    # same server; they never touch the deployed tables.
+    if [ "${test_rc}" -eq 0 ]; then
+        echo "Running database migration tests..."
+        DB_URL="${DB_URL}" go test -v -count=1 -tags=e2e "${REPO}/pkg/api/server/db/migrations/..." "${REPO}/cmd/results-admin/..." || test_rc=$?
+    fi
     set -x
 
     kill "${PF_PID}" 2>/dev/null || true
