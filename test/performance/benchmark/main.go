@@ -31,10 +31,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -85,7 +85,7 @@ func newStoreCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = clients.Close() }()
-			g, err := newGenerator(cfg, true) // store writes the live range
+			g, err := newGenerator(cfg, storePartition)
 			if err != nil {
 				return err
 			}
@@ -102,14 +102,18 @@ func newStoreCmd() *cobra.Command {
 				if err := printSendLog(log); err != nil {
 					return err
 				}
-			if err := writeSendLog(cfg.OutputPath, log); err != nil {
-				return err
+				if err := writeSendLog(cfg.OutputPath, log); err != nil {
+					return err
+				}
 			}
 			hash, err := contentHash(g)
 			if err != nil {
 				return err
 			}
-			return emitReport(ctx, cfg, "store", "grpc", reportExtra{datasetHash: hash}, m.Snapshot())
+			return emitReport(ctx, cfg, "store", "grpc", reportExtra{
+				datasetHash: hash,
+				writeSpace:  g.Config().UIDs.Space.String(),
+			}, m.Snapshot())
 		},
 	}
 	bindCommon(cmd, cfg)
@@ -139,7 +143,7 @@ func newQueryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			g, err := newGenerator(cfg, false)
+			g, err := newGenerator(cfg, seedPartition)
 			if err != nil {
 				return err
 			}
@@ -148,12 +152,16 @@ func newQueryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			queryHash, err := queryScheduleHash(queries, pageSizes, nsSeq)
+			if err != nil {
+				return err
+			}
 
 			read := func(ctx context.Context, workerID, iter int, m *metrics.MetricSet) {
-				q := queries[iter%len(queries)]
-				ps := pageSizes[iter%len(pageSizes)]
-				ns := namespaces[nsSeq[(workerID+iter)%len(nsSeq)]]
-				runQuery(ctx, pick(iter), q, ns, ps, m)
+				q := queries[(iter+workerID)%len(queries)]
+				ps := pageSizes[(iter+2*workerID)%len(pageSizes)]
+				ns := namespaces[nsSeq[(iter+3*workerID)%len(nsSeq)]]
+				runQuery(ctx, pick(iter+workerID), q, ns, ps, m)
 			}
 			var m *metrics.MetricSet
 			if cfg.DurationSec > 0 {
@@ -167,7 +175,7 @@ func newQueryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return emitReport(ctx, cfg, "query", transport, reportExtra{datasetHash: hash}, m.Snapshot())
+			return emitReport(ctx, cfg, "query", transport, reportExtra{datasetHash: hash, queryHash: queryHash}, m.Snapshot())
 		},
 	}
 	bindCommon(cmd, cfg)
@@ -198,11 +206,11 @@ func newMixedCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = clients.Close() }()
-			live, err := newGenerator(cfg, true)
+			live, err := newGenerator(cfg, mixedPartition)
 			if err != nil {
 				return err
 			}
-			seed, err := newGenerator(cfg, false)
+			seed, err := newGenerator(cfg, seedPartition)
 			if err != nil {
 				return err
 			}
@@ -221,6 +229,8 @@ func newMixedCmd() *cobra.Command {
 			}
 			return emitReport(ctx, cfg, "mixed", "grpc", reportExtra{
 				datasetHash: hash,
+				writeSpace:  live.Config().UIDs.Space.String(),
+				pageSize:    pageSize,
 				readRatio:   readRatio,
 				writeRatio:  writeRatio,
 			}, m.Snapshot())
@@ -257,8 +267,9 @@ func newLoadCmd() *cobra.Command {
 				if err := printSendLog(log); err != nil {
 					return err
 				}
-			if err := writeSendLog(cfg.OutputPath, log); err != nil {
-				return err
+				if err := writeSendLog(cfg.OutputPath, log); err != nil {
+					return err
+				}
 			}
 			if err := emitReport(ctx, cfg, "load", "grpc", reportExtra{
 				datasetHash: def.ContentHash,
@@ -287,7 +298,7 @@ func newDatasetCmd() *cobra.Command {
 		Use:   "dataset",
 		Short: "Emit the golden DatasetDefinition (no cluster required)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			g, err := newGenerator(cfg, false)
+			g, err := newGenerator(cfg, seedPartition)
 			if err != nil {
 				return err
 			}
@@ -295,7 +306,7 @@ func newDatasetCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return withOutput(cfg.OutputPath, func(w *os.File) error {
+			return withOutput(cfg.OutputPath, func(w io.Writer) error {
 				return generator.WriteDefinition(w, def)
 			})
 		},
@@ -307,14 +318,19 @@ func newDatasetCmd() *cobra.Command {
 // reportExtra carries mode-specific report fields.
 type reportExtra struct {
 	datasetHash string
+	writeSpace  string
+	queryHash   string
+	pageSize    int32
 	readRatio   int
 	writeRatio  int
 	seedLoad    *report.SeedLoadMetrics
 }
 
-// emitReport prints the completed JSON report to stdout. Callers that want to
-// keep it redirect stdout themselves (e.g. `bench store > store.json`).
+// emitReport prints the completed JSON report to stdout and optionally a file.
 func emitReport(ctx context.Context, cfg *RunConfig, mode, transport string, extra reportExtra, snap metrics.Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	meta := report.CaptureMeta(ctx)
 	meta.DatasetVersion = cfg.DatasetVersion
 	meta.DatasetHash = extra.datasetHash
@@ -333,10 +349,41 @@ func emitReport(ctx context.Context, cfg *RunConfig, mode, transport string, ext
 		WriteRatio:  extra.writeRatio,
 		Dataset:     cfg.Dataset,
 		Seed:        cfg.Seed,
+		WriteSpace:  extra.writeSpace,
+		QueryHash:   extra.queryHash,
+		PageSize:    extra.pageSize,
 	}
 	rep := report.New(meta, rc, snap)
 	rep.Metrics.SeedLoad = extra.seedLoad
-	return report.Write(os.Stdout, rep)
+	if cfg.OutputPath == "" {
+		return report.Write(os.Stdout, rep)
+	}
+	return withOutput(cfg.OutputPath, func(w io.Writer) error {
+		return report.Write(io.MultiWriter(w, os.Stdout), rep)
+	})
+}
+
+// withOutput writes to the requested path, or stdout when no path is set.
+func withOutput(path string, write func(io.Writer) error) error {
+	if path == "" {
+		return write(os.Stdout)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { //nolint:gosec // operator-provided output path
+		return fmt.Errorf("creating output directory for %q: %w", path, err)
+	}
+	f, err := os.Create(path) //nolint:gosec // operator-provided output path
+	if err != nil {
+		return err
+	}
+	return errors.Join(write(f), f.Close())
+}
+
+func writeSendLog(path string, log *sendLog) error {
+	if path == "" {
+		return nil
+	}
+	sidecar := strings.TrimSuffix(path, filepath.Ext(path)) + ".sendlog.json"
+	return withOutput(sidecar, log.write)
 }
 
 // listerPicker returns a function selecting the transport for a given iteration.

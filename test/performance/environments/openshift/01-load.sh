@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Phase 2 — load the tier-2 seed dataset through the API.
+# Phase 1 — load the tier-2 seed dataset through the API.
 #
 # The committed defaults below are the small/ephemeral-cluster profile that fits the
 # bundled 1Gi Postgres PVC and 3Gi DB node. A full 5-10 GB tier-2 baseline needs a
@@ -30,7 +30,7 @@
 # SubjectAccessReview against the kube-apiserver) on EVERY gRPC call, and each
 # PipelineRun is ~7 calls. That auth path — not Postgres or --concurrency — is the
 # store bottleneck, capped by the API server's client-go rate limits (K8S_QPS/
-# K8S_BURST). 01-install.sh applies the shared api-client-tuning component so auth
+# K8S_BURST). 00-install.sh applies the shared api-client-tuning component so auth
 # keeps up; if you see "client-side throttling" delays in the API log, edit that
 # component and re-install. Load time scales linearly with BENCH_COUNT, so size it to
 # the ~90-min budget.
@@ -48,7 +48,8 @@ source "${HERE}/common.sh"
 
 bench::resolve_cluster "$@"
 bench::start_timer
-bench::phase "phase 2: load (${CLUSTER})"
+bench::phase "phase 1: load (${CLUSTER})"
+bench::check_target
 
 # Tier-2 defaults scale far above tier-1; override for a quick kind dry run.
 COUNT="${BENCH_COUNT:-10000}"
@@ -73,7 +74,7 @@ if [ -n "${BENCH_SEED_DUMP:-}" ]; then
     # The bundled Postgres is a StatefulSet, so the pod name is deterministic.
     pod="tekton-results-postgres-0"
     if ! bench::kubectl get pod "${pod}" --namespace="${NAMESPACE}" >/dev/null 2>&1; then
-        echo "error: ${pod} not found in ${NAMESPACE}; run 01-install.sh first" >&2
+        echo "error: ${pod} not found in ${NAMESPACE}; run 00-install.sh first" >&2
         exit 1
     fi
     bench::kubectl exec -i --namespace="${NAMESPACE}" "${pod}" -- \
@@ -96,4 +97,4 @@ go run "${BENCHMARK}" load --verify \
     --tier tier2 \
     --dataset seed-large --dataset-version seed-large-v1
 
-bench::phase "phase 2: load complete (${CLUSTER})"
+bench::phase "phase 1: load complete (${CLUSTER})"

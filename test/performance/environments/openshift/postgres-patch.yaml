@@ -18,7 +18,7 @@
 # pod as the database node and taints it (NoExecute by default) so other workloads
 # are evicted; the tolerations below let Postgres stay. Requests are sized for a
 # small/ephemeral cluster; the limit allows use of otherwise idle CPU/memory. Keep
-# requests.memory in sync with BENCH_DB_MIN_MEMORY in 01-install.sh.
+# requests.memory in sync with BENCH_DB_MIN_MEMORY in 00-install.sh.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

@@ -13,13 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Phase 3 — run the store / query / mixed benchmarks at tier 2 and write reports.
+# Phase 2 — run the store / query / mixed benchmarks at tier 2 and write reports.
 #
 # Reports land under BENCH_OUTPUT_DIR (default test/performance/output/tier2) tagged
 # with --tier tier2. The query driver replays the committed, KubeArchive-derived
-# query mix by default (see benchmark/workload); override with --query-spec.
+# query mix by default (see benchmark/workload).
 #
-# The default BENCH_COUNT matches the small/ephemeral-cluster profile (see 02-load.sh
+# The default BENCH_COUNT matches the small/ephemeral-cluster profile (see 01-load.sh
 # and postgres-patch.yaml) so a run fits the bundled 1Gi Postgres PVC and the 3Gi DB
 # node. A true 5-10 GB tier-2 baseline needs a larger BENCH_COUNT (~200k) plus a
 # larger Postgres volume and DB node than the committed defaults provide — that
@@ -38,7 +38,8 @@ source "${HERE}/common.sh"
 
 bench::resolve_cluster "$@"
 bench::start_timer
-bench::phase "phase 3: benchmark (${CLUSTER})"
+bench::phase "phase 2: benchmark (${CLUSTER})"
+bench::check_target
 
 OUTPUT_DIR="${BENCH_OUTPUT_DIR:-${ROOT}/test/performance/output/tier2}"
 mkdir -p "${OUTPUT_DIR}"
@@ -69,72 +70,28 @@ common=(--cert "${CERT}" --token "${TOKEN}" --tier tier2 --count "${COUNT}" --co
 # client to the deployment under test.
 bench::refresh_token "${TOKEN_NAMESPACE}" all-namespaces-admin-access "${TOKEN}"
 bench::api_forward "${NAMESPACE}"
-
-bench::phase "phase 3: store"
-go run "${BENCHMARK}" store "${common[@]}" --output "${OUTPUT_DIR}/store.json"
-
-bench::phase "phase 3: query"
-go run "${BENCHMARK}" query "${common[@]}" --transport both --duration "${DURATION}" --output "${OUTPUT_DIR}/query.json"
-
-bench::phase "phase 3: mixed"
-go run "${BENCHMARK}" mixed "${common[@]}" --duration "${DURATION}" --output "${OUTPUT_DIR}/mixed.json"
-
-bench::phase "phase 3: benchmark complete (${CLUSTER})"
-echo "Reports written to ${OUTPUT_DIR}"
-
-# Validate that all reports are valid JSON (belt-and-suspenders; the benchmark would
-# have errored on write if JSON serialization failed, but this catches any post-write
-# corruption or incomplete files before an operator tries to compare them).
-echo
-echo "Validating reports..."
-found=0
-for report in "${OUTPUT_DIR}"/*.json; do
-    [ -e "${report}" ] || continue
-    # Skip the .sendlog.json sidecar (it's valid JSON but not a report).
-    case "${report}" in *.sendlog.json) continue ;; esac
-    found=1
-    if bench::validate_json "${report}"; then
-        echo "  ✓ $(basename "${report}")"
-    else
-        echo "  ✗ $(basename "${report}") is not valid JSON" >&2
-        exit 1
-    fi
-done
-
-if [ "${found}" -eq 0 ]; then
-    echo "error: ${OUTPUT_DIR} contains no JSON reports; the benchmark may have failed" >&2
+BENCH_SERVER_IMAGE="$(bench::kubectl get deployment tekton-results-api --namespace="${NAMESPACE}" \
+    -o jsonpath='{.spec.template.spec.containers[?(@.name=="api")].image}')"
+if [ -z "${BENCH_SERVER_IMAGE}" ]; then
+    echo "error: could not determine the deployed Results API image" >&2
     exit 1
 fi
+export BENCH_SERVER_IMAGE
 
-cat <<EOF
+bench::phase "phase 2: store"
+go run "${BENCHMARK}" store "${common[@]}" --output "${OUTPUT_DIR}/store.json"
 
-========================================
-Tier-2 benchmark complete (${CLUSTER})
-========================================
+bench::phase "phase 2: query"
+go run "${BENCHMARK}" query "${common[@]}" --transport both --duration "${DURATION}" --output "${OUTPUT_DIR}/query.json"
 
-Reports: ${OUTPUT_DIR}
+bench::phase "phase 2: mixed"
+go run "${BENCHMARK}" mixed "${common[@]}" --duration "${DURATION}" --output "${OUTPUT_DIR}/mixed.json"
 
-Next steps:
+for mode in store query mixed; do
+    report="${OUTPUT_DIR}/${mode}.json"
+    go run "${BENCHMARK}" compare "${report}" "${report}" >/dev/null
+done
 
-  1. Compare against a baseline to detect regressions:
-
-     go run ${BENCHMARK} compare \\
-       <baseline.json> \\
-       ${OUTPUT_DIR}/query.json
-
-     (exits non-zero if p99_ms or throughput_per_sec regressed beyond the threshold)
-
-  2. If this is your FIRST tier-2 run, save it as your baseline:
-
-     COMMIT=\$(git rev-parse --short HEAD)
-     mkdir -p ${ROOT}/test/performance/baselines/current
-     cp ${OUTPUT_DIR}/query.json \\
-        ${ROOT}/test/performance/baselines/current/tier2-seed-large-v1-\${COMMIT}.json
-
-  3. Promote validated runs to the committed results tree:
-
-     ${ROOT}/test/performance/results/<milestone>/tier2-seed-large-v1-<commit>.json
-
-     See test/performance/results/README.md for the milestone-gate process.
-
-EOF
+bench::phase "phase 2: benchmark complete (${CLUSTER})"
+echo "Validated reports in ${OUTPUT_DIR}"
+echo "See ${HERE}/README.md for comparison and baseline promotion."

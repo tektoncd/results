@@ -13,13 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Phase 1 — install Tekton Results + Postgres for a tier-2 run.
+# Phase 0 — validate the target cluster and install Tekton Results + Postgres.
 #
-# openshift: install the app, then apply the tier-2 Postgres tuning (dedicated-node
-#            nodeSelector + larger postgresql.conf). BENCH_DB_URL only skips
-#            tuning; external connection configuration is still manual.
-# kind:      delegate to the tier-1 local-DB installer; the tier-2 Postgres tuning
-#            (dedicated node) does not apply on a single-node kind cluster.
+# openshift: validate a booked disposable cluster, install the app, then apply
+#            tier-2 Postgres tuning. BENCH_DB_URL only skips local tuning.
+# kind:      reuse or create a local Kind cluster and use the tier-1 installer.
 
 set -euo pipefail
 
@@ -31,12 +29,34 @@ source "${HERE}/common.sh"
 
 bench::resolve_cluster "$@"
 bench::start_timer
-bench::phase "phase 1: install (${CLUSTER})"
+bench::phase "phase 0: install (${CLUSTER})"
 
 if [ "${CLUSTER}" = "kind" ]; then
+    if [[ "$(kubectl config current-context 2>/dev/null || true)" == kind-* ]] &&
+        kubectl cluster-info >/dev/null 2>&1; then
+        echo "Reusing the current Kind context."
+    else
+        echo "Standing up the tier-1 Kind cluster..."
+        "${ROOT}/test/performance/environments/kind/00-kind-up.sh"
+    fi
+    bench::check_target
     echo "kind mode: installing the tier-1 local-DB deployment."
     "${ROOT}/test/performance/environments/kind/01-install-localdb.sh"
+    bench::phase "phase 0: install complete (${CLUSTER})"
     exit 0
+fi
+
+bench::check_target
+nodes="$(kubectl get nodes --no-headers | wc -l)"
+echo "Cluster reachable with ${nodes} node(s)."
+if [ "${nodes}" -lt 3 ]; then
+    echo "warning: expected a multi-node cluster for a representative tier-2 run (got ${nodes})" >&2
+fi
+
+echo "Waiting for all nodes to be Ready..."
+if ! kubectl wait --for=condition=Ready nodes --all --timeout=180s; then
+    echo "error: not all nodes are Ready; the cluster may still be booting — wait and retry" >&2
+    exit 1
 fi
 
 export SSL_INCLUDE_LOCALHOST="${SSL_INCLUDE_LOCALHOST:-true}"
@@ -215,7 +235,7 @@ bench::kubectl wait deployment tekton-results-api --namespace="${NAMESPACE}" --f
 
 cat <<EOF
 
-Phase 1 complete (cluster=${CLUSTER}).
+Phase 0 complete (cluster=${CLUSTER}).
 
 Set the connection env before loading:
   export API_SERVER_ADDR=<api route or forwarded address>

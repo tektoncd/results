@@ -123,7 +123,7 @@ func TestLoadSeedChildErrorsReport(t *testing.T) {
 	cfg.Concurrency = 2
 	cfg.ChildMin = 2
 	cfg.ChildMax = 2
-	g, err := newGenerator(cfg, false)
+	g, err := newGenerator(cfg, seedPartition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,15 +190,28 @@ func TestLoadReportSurvivesVerificationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := newRootCmd()
+	reportPath := filepath.Join(credentialsDir, "out", "load.json")
 	cmd.SetArgs([]string{
 		"load",
 		"--server-addr", https.URL, "--server-name", "127.0.0.1",
 		"--cert", certPath, "--token", tokenPath,
 		"--count", "2", "--child-min", "2", "--child-max", "2", "--verify",
+		"--output", reportPath, "--debug",
 	})
 	stdout, err := captureStdout(t, func() error { return cmd.ExecuteContext(context.Background()) })
 	if err == nil || !strings.Contains(err.Error(), "seed verification failed") {
 		t.Fatalf("load --verify error = %v, want verification failure", err)
+	}
+	saved, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(saved) != string(stdout) {
+		t.Fatal("saved report differs from stdout")
+	}
+	log, err := os.ReadFile(filepath.Join(filepath.Dir(reportPath), "load.sendlog.json"))
+	if err != nil || !json.Valid(log) {
+		t.Fatalf("missing or invalid debug sidecar: %v", err)
 	}
 	var got report.Report
 	if err := json.Unmarshal(stdout, &got); err != nil {

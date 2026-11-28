@@ -17,6 +17,8 @@ limitations under the License.
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -82,30 +84,65 @@ func planFromSpec(spec *workload.QueryMixSpec) (queryPlan, error) {
 	if err := spec.Validate(); err != nil {
 		return queryPlan{}, err
 	}
-	var p queryPlan
 	labelKey := topLabelKey(spec)
+	queries := make([]weighted[query], 0, len(spec.Operations))
 	for _, op := range spec.Operations {
-		q := queryForOp(op, labelKey)
-		for i := 0; i < expandCount(op.Weight); i++ {
-			p.queries = append(p.queries, q)
-		}
+		queries = append(queries, weighted[query]{queryForOp(op, labelKey), expandCount(op.Weight)})
 	}
+	pageSizes := make([]weighted[int32], 0, len(spec.PageSizes))
 	for _, ps := range spec.PageSizes {
 		if ps.Limit <= 0 || ps.Limit > math.MaxInt32 {
 			continue
 		}
-		limit := int32(ps.Limit)
-		for i := 0; i < expandCount(ps.Weight); i++ {
-			p.pageSizes = append(p.pageSizes, limit)
-		}
+		pageSizes = append(pageSizes, weighted[int32]{int32(ps.Limit), expandCount(ps.Weight)}) //nolint:gosec // limit checked above
 	}
-	if len(p.queries) == 0 {
+	if len(queries) == 0 {
 		return queryPlan{}, fmt.Errorf("query-mix spec produced no queries")
 	}
-	if len(p.pageSizes) == 0 {
-		p.pageSizes = []int32{1000}
+	if len(pageSizes) == 0 {
+		pageSizes = append(pageSizes, weighted[int32]{1000, 1})
 	}
-	return p, nil
+	return queryPlan{queries: interleave(queries), pageSizes: interleave(pageSizes)}, nil
+}
+
+type weighted[T any] struct {
+	value T
+	count int
+}
+
+// interleave uses smooth weighted round robin so short prefixes represent the
+// mix and a whole cycle contains the configured number of each entry.
+func interleave[T any](entries []weighted[T]) []T {
+	total := 0
+	for _, entry := range entries {
+		total += entry.count
+	}
+	sequence := make([]T, 0, total)
+	credits := make([]int, len(entries))
+	for range total {
+		next := 0
+		for i, entry := range entries {
+			credits[i] += entry.count
+			if credits[i] > credits[next] {
+				next = i
+			}
+		}
+		sequence = append(sequence, entries[next].value)
+		credits[next] -= total
+	}
+	return sequence
+}
+
+func queryScheduleHash(queries []query, pageSizes []int32, namespaces []int) (string, error) {
+	data, err := json.Marshal(struct {
+		Queries    []query
+		PageSizes  []int32
+		Namespaces []int
+	}{queries, pageSizes, namespaces})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
 // queryForOp maps one spec operation to the closest Results/Records query.
@@ -120,10 +157,8 @@ func queryForOp(op workload.OperationWeight, labelKey string) query {
 			filter = fmt.Sprintf(`%s && data.metadata.labels[%q] != ""`, dt, labelKey)
 		}
 		return query{Name: "spec-label-list", Kind: kindRecords, Op: "list_records_label", Parent: "%s/results/-", Filter: filter}
-	case workload.OpGetByName:
-		return query{Name: "spec-get-by-name", Kind: kindRecords, Op: "get_record_by_name", Parent: "%s/results/-", Filter: dt, Single: true}
-	case workload.OpOwnerUIDLookup:
-		return query{Name: "spec-owner-uid", Kind: kindRecords, Op: "owner_uid_lookup", Parent: "%s/results/-", Filter: dt, Single: true}
+	case workload.OpGetByName, workload.OpOwnerUIDLookup:
+		return query{Name: "spec-first-page", Kind: kindRecords, Op: "list_records_first_page", Parent: "%s/results/-", Filter: dt, Single: true}
 	case workload.OpListByNamespaceKind:
 		return query{Name: "spec-list", Kind: kindRecords, Op: "list_records_type", Parent: "%s/results/-", Filter: dt}
 	default:
@@ -153,22 +188,23 @@ func topLabelKey(spec *workload.QueryMixSpec) string {
 // honor the fan-out: the hottest namespace (index 0) appears with frequency
 // TopShare, the rest spread round-robin over the others.
 func namespaceSequence(nsCount int, f workload.NamespaceFanout) []int {
-	if nsCount <= 1 {
+	if nsCount <= 1 || f.TopShare >= 1 {
 		return []int{0}
 	}
-	if f.TopShare <= 0 || f.TopShare >= 1 {
+	if f.TopShare <= 0 {
 		return identitySequence(nsCount)
 	}
 	hot := int(math.Round(f.TopShare * planResolution))
 	if hot < 1 {
 		hot = 1
 	}
-	seq := make([]int, 0, planResolution)
-	for i := 0; i < hot; i++ {
-		seq = append(seq, 0)
-	}
-	for i := 0; i < planResolution-hot; i++ {
-		seq = append(seq, 1+(i%(nsCount-1)))
+	seq := make([]int, planResolution)
+	cold := 0
+	for i := range seq {
+		if (i+1)*hot/planResolution == i*hot/planResolution {
+			seq[i] = 1 + cold%(nsCount-1)
+			cold++
+		}
 	}
 	return seq
 }

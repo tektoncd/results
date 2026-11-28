@@ -18,9 +18,8 @@
 #
 # The tier-2 pipeline targets an ephemeral multi-node OpenShift cluster, but every
 # phase also accepts `--cluster kind` so the whole flow can be dry-run locally
-# before booking OpenShift time. The chosen value is exported as BENCH_CLUSTER so
-# it threads through the phases when they are run in the same shell; each phase
-# also accepts its own --cluster flag.
+# before booking OpenShift time. Export BENCH_CLUSTER before running the workflow
+# or pass --cluster explicitly to each phase.
 
 # BENCH_BUDGET_SECONDS is the tier-2 session budget (default 90 minutes). Phase
 # banners warn once elapsed time crosses it.
@@ -79,6 +78,60 @@ bench::phase() {
     fi
 }
 
+# bench::check_target checks the active context before any benchmark phase mutates it.
+bench::check_target() {
+    if ! kubectl cluster-info >/dev/null 2>&1; then
+        echo "error: no reachable cluster in the current kube context" >&2
+        return 1
+    fi
+    if [ "${CLUSTER}" = "kind" ]; then
+        if [[ "$(kubectl config current-context)" != kind-* ]]; then
+            echo "error: expected a Kind context for --cluster kind" >&2
+            return 1
+        fi
+        return 0
+    fi
+
+    echo "Validating the booked ephemeral OpenShift cluster in the current kube context."
+    if ! kubectl get clusterversion >/dev/null 2>&1; then
+        echo "error: the current kube context does not point to OpenShift; use --cluster kind for a local dry run" >&2
+        return 1
+    fi
+
+    local production_results namespaces prod_namespaces cluster_server cluster_host
+    production_results="$(kubectl get deployment tekton-results-api -n openshift-pipelines --ignore-not-found -o name)" || return
+    if [ -n "${production_results}" ]; then
+        bench::production_marker "this cluster has Tekton Results installed in openshift-pipelines" || return
+    fi
+
+    namespaces="$(kubectl get namespaces -o name)" || return
+    prod_namespaces="$(awk 'tolower($0) ~ /production|prod-|staging/ && ++matches <= 3' <<<"${namespaces}")" || return
+    if [ -n "${prod_namespaces}" ]; then
+        bench::production_marker "cluster has production-named namespaces: ${prod_namespaces}" || return
+    fi
+
+    cluster_server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" || return
+    if [ -z "${cluster_server}" ]; then
+        echo "error: unable to determine the API server for the current kube context" >&2
+        return 1
+    fi
+    cluster_host="${cluster_server#*://}"
+    cluster_host="${cluster_host%%[:/]*}"
+    case "${cluster_host}" in
+        *.openshiftapps.com | *ephemeral* | *tmp-* | *test-*) ;;
+        *) bench::production_marker "cluster domain does not match ephemeral patterns: ${cluster_host}" ;;
+    esac
+}
+
+bench::production_marker() {
+    echo "warning: $1" >&2
+    if [ "${BENCH_ALLOW_PRODUCTION:-no}" != "yes" ]; then
+        echo "error: set BENCH_ALLOW_PRODUCTION=yes only if this cluster is disposable" >&2
+        return 1
+    fi
+    echo "warning: proceeding with BENCH_ALLOW_PRODUCTION=yes" >&2
+}
+
 # bench::kubectl runs kubectl (OpenShift's oc is compatible for the verbs used
 # here); callers rely on the active KUBECONFIG context.
 bench::kubectl() {
@@ -125,7 +178,7 @@ bench::api_forward() {
 
     if ! bench::kubectl wait deployment tekton-results-api --namespace="${namespace}" \
         --for=condition=available --timeout=120s; then
-        echo "error: tekton-results-api is not available in ${namespace}; run 01-install.sh first" >&2
+        echo "error: tekton-results-api is not available in ${namespace}; run 00-install.sh first" >&2
         return 1
     fi
 
@@ -212,18 +265,4 @@ bench::clear_db_node_reservation() {
         bench::kubectl taint node "${n}" tekton-results.dev/role- >/dev/null 2>&1 || true
         bench::kubectl label node "${n}" tekton-results.dev/role- >/dev/null 2>&1 || true
     done
-}
-
-# bench::validate_json checks that a file parses as JSON, preferring python3, then
-# jq, and finally a minimal structural check so the phase does not hard-depend on
-# any single tool being installed on the operator's workstation.
-bench::validate_json() {
-    local file="$1"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c "import json,sys; json.load(open(sys.argv[1]))" "${file}" >/dev/null 2>&1
-    elif command -v jq >/dev/null 2>&1; then
-        jq -e . "${file}" >/dev/null 2>&1
-    else
-        [ -s "${file}" ] && head -c1 "${file}" | grep -q '{'
-    fi
 }

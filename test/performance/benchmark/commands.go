@@ -18,6 +18,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -54,13 +55,13 @@ func newDeriveCmd() *cobra.Command {
 			if input != "" {
 				spec.Source = fmt.Sprintf("derived from %s", filepath.Base(input))
 			}
-			return withOutput(output, func(w *os.File) error {
+			return withOutput(output, func(w io.Writer) error {
 				return workload.Write(w, spec)
 			})
 		},
 	}
 	cmd.Flags().StringVar(&input, "input", "", "access-log file to read; empty reads stdin")
-	cmd.Flags().StringVar(&output, "output", "", "spec output path; empty writes /tmp/<timestamp>-<commit>.json")
+	cmd.Flags().StringVar(&output, "output", "", "spec output file; empty writes to stdout")
 	return cmd
 }
 
@@ -82,7 +83,10 @@ func newCompareCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c := compareReports(baseline, candidate, threshold)
+			c, err := compareReports(baseline, candidate, threshold)
+			if err != nil {
+				return err
+			}
 			writeComparison(cmd.OutOrStdout(), c)
 			if regressed := c.regressions(); len(regressed) > 0 {
 				return fmt.Errorf("%d metric(s) regressed beyond %.0f%% threshold", len(regressed), threshold*100)

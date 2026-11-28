@@ -19,8 +19,10 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
-	"sort"
+	"slices"
 
 	"github.com/tektoncd/results/test/performance/report"
 )
@@ -44,8 +46,7 @@ type metricDelta struct {
 
 // comparison is the full result of comparing two reports.
 type comparison struct {
-	Warnings []string
-	Deltas   []metricDelta
+	Deltas []metricDelta
 }
 
 // regressions returns the deltas that breached the threshold.
@@ -59,35 +60,74 @@ func (c comparison) regressions() []metricDelta {
 	return out
 }
 
-// compareReports diffs candidate against baseline and flags metrics whose change
-// exceeds threshold in the unfavorable direction. Throughput is higher-is-better;
-// per-op p99 latency is lower-is-better. Mismatched mode or dataset hash yields a
-// warning (not a failure) because the numbers are then not strictly comparable.
-func compareReports(baseline, candidate *report.Report, threshold float64) comparison {
-	var c comparison
+// compareReports checks that both runs are usable and exercise the same workload
+// before evaluating throughput and per-operation p99 latency.
+func compareReports(baseline, candidate *report.Report, threshold float64) (comparison, error) {
+	if threshold < 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		return comparison{}, fmt.Errorf("threshold must be finite and non-negative")
+	}
+	if err := validateReport(baseline); err != nil {
+		return comparison{}, fmt.Errorf("invalid baseline: %w", err)
+	}
+	if err := validateReport(candidate); err != nil {
+		return comparison{}, fmt.Errorf("invalid candidate: %w", err)
+	}
 	if baseline.Meta.Mode != candidate.Meta.Mode {
-		c.Warnings = append(c.Warnings, fmt.Sprintf("mode differs: baseline %q vs candidate %q", baseline.Meta.Mode, candidate.Meta.Mode))
+		return comparison{}, fmt.Errorf("mode differs: baseline %q vs candidate %q", baseline.Meta.Mode, candidate.Meta.Mode)
 	}
-	if baseline.Meta.DatasetHash != candidate.Meta.DatasetHash {
-		c.Warnings = append(c.Warnings, fmt.Sprintf("dataset hash differs: baseline %q vs candidate %q (results may not be comparable)", baseline.Meta.DatasetHash, candidate.Meta.DatasetHash))
+	if baseline.Meta.Tier != candidate.Meta.Tier {
+		return comparison{}, fmt.Errorf("tier differs: baseline %q vs candidate %q", baseline.Meta.Tier, candidate.Meta.Tier)
+	}
+	if baseline.Meta.DatasetVersion != candidate.Meta.DatasetVersion || baseline.Meta.DatasetHash != candidate.Meta.DatasetHash {
+		return comparison{}, fmt.Errorf("dataset differs: baseline %s (%s) vs candidate %s (%s)",
+			baseline.Meta.DatasetVersion, baseline.Meta.DatasetHash, candidate.Meta.DatasetVersion, candidate.Meta.DatasetHash)
+	}
+	if baseline.Config != candidate.Config {
+		return comparison{}, fmt.Errorf("workload configuration differs: baseline %+v vs candidate %+v", baseline.Config, candidate.Config)
 	}
 
-	c.Deltas = append(c.Deltas, newDelta("throughput_per_sec", baseline.Metrics.ThroughputPerSec, candidate.Metrics.ThroughputPerSec, threshold, true))
-
-	for _, op := range sortedOps(baseline.Metrics.ByOp, candidate.Metrics.ByOp) {
-		b, inBase := baseline.Metrics.ByOp[op]
-		cand, inCand := candidate.Metrics.ByOp[op]
-		if !inBase {
-			c.Warnings = append(c.Warnings, fmt.Sprintf("operation %q present in candidate but not baseline", op))
-			continue
-		}
-		if !inCand {
-			c.Warnings = append(c.Warnings, fmt.Sprintf("operation %q present in baseline but not candidate", op))
-			continue
-		}
-		c.Deltas = append(c.Deltas, newDelta(op+".p99_ms", b.P99MS, cand.P99MS, threshold, false))
+	if len(baseline.Metrics.ByOp) != len(candidate.Metrics.ByOp) {
+		return comparison{}, fmt.Errorf("operation sets differ: baseline %v vs candidate %v",
+			slices.Sorted(maps.Keys(baseline.Metrics.ByOp)), slices.Sorted(maps.Keys(candidate.Metrics.ByOp)))
 	}
-	return c
+	c := comparison{Deltas: []metricDelta{
+		newDelta("throughput_per_sec", baseline.Metrics.ThroughputPerSec, candidate.Metrics.ThroughputPerSec, threshold, true),
+	}}
+	for _, op := range slices.Sorted(maps.Keys(baseline.Metrics.ByOp)) {
+		cand, ok := candidate.Metrics.ByOp[op]
+		if !ok {
+			return comparison{}, fmt.Errorf("candidate is missing operation %q", op)
+		}
+		c.Deltas = append(c.Deltas, newDelta(op+".p99_ms", baseline.Metrics.ByOp[op].P99MS, cand.P99MS, threshold, false))
+	}
+	return c, nil
+}
+
+func validateReport(rep *report.Report) error {
+	if rep.SchemaVersion != report.SchemaVersion {
+		return fmt.Errorf("unsupported report schema version %q", rep.SchemaVersion)
+	}
+	if rep.Meta.Mode == "" || rep.Meta.Tier == "" || rep.Meta.DatasetVersion == "" || rep.Meta.DatasetHash == "" {
+		return fmt.Errorf("missing mode, tier, dataset version, or dataset hash")
+	}
+	m := rep.Metrics
+	if m.TotalOps <= 0 || len(m.ByOp) == 0 || !(m.ThroughputPerSec > 0) || math.IsInf(m.ThroughputPerSec, 0) {
+		return fmt.Errorf("no usable operation samples or throughput")
+	}
+	if m.TotalErrors != 0 {
+		return fmt.Errorf("recorded %d operation errors in %d attempts", m.TotalErrors, m.TotalOps)
+	}
+	var count int64
+	for op, samples := range m.ByOp {
+		if samples.Count <= 0 || samples.Errors != 0 || samples.P99MS < 0 || math.IsNaN(samples.P99MS) || math.IsInf(samples.P99MS, 0) {
+			return fmt.Errorf("operation %q has invalid or failed samples", op)
+		}
+		count += samples.Count
+	}
+	if count != m.TotalOps {
+		return fmt.Errorf("operation counts total %d, expected %d", count, m.TotalOps)
+	}
+	return nil
 }
 
 // newDelta computes one metric delta and decides whether it is a regression.
@@ -106,29 +146,8 @@ func newDelta(name string, baseline, candidate, threshold float64, higherIsBette
 	return d
 }
 
-// sortedOps returns the union of operation names across both reports, sorted so
-// output ordering is deterministic.
-func sortedOps(a, b map[string]report.OpReport) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	for k := range a {
-		seen[k] = true
-	}
-	for k := range b {
-		seen[k] = true
-	}
-	ops := make([]string, 0, len(seen))
-	for k := range seen {
-		ops = append(ops, k)
-	}
-	sort.Strings(ops)
-	return ops
-}
-
 // writeComparison renders the comparison as a human-readable table.
 func writeComparison(w io.Writer, c comparison) {
-	for _, warn := range c.Warnings {
-		_, _ = fmt.Fprintf(w, "warning: %s\n", warn)
-	}
 	_, _ = fmt.Fprintf(w, "%-40s %14s %14s %10s  %s\n", "METRIC", "BASELINE", "CANDIDATE", "CHANGE", "VERDICT")
 	for _, d := range c.Deltas {
 		_, _ = fmt.Fprintf(w, "%-40s %14.2f %14.2f %+9.1f%%  %s\n", d.Name, d.Baseline, d.Candidate, d.PctChange*100, verdict(d))

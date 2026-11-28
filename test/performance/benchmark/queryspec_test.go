@@ -93,16 +93,16 @@ func TestQueryForOp(t *testing.T) {
 			wantFilter: `data.metadata.labels["appstudio.openshift.io/application"]`,
 		},
 		{
-			name:       "get by name is a single-page point lookup",
+			name:       "get by name maps to a first page list",
 			op:         workload.OperationWeight{Type: workload.OpGetByName, Kind: "pipelineruns"},
-			wantOp:     "get_record_by_name",
+			wantOp:     "list_records_first_page",
 			wantSingle: true,
 			wantFilter: "data_type == PIPELINE_RUN",
 		},
 		{
-			name:       "owner uid lookup is a single-page point lookup",
+			name:       "owner uid lookup maps to a first page list",
 			op:         workload.OperationWeight{Type: workload.OpOwnerUIDLookup, Kind: "taskruns"},
-			wantOp:     "owner_uid_lookup",
+			wantOp:     "list_records_first_page",
 			wantSingle: true,
 			wantFilter: "data_type == TASK_RUN",
 		},
@@ -199,6 +199,29 @@ func TestExpandCount(t *testing.T) {
 	for _, tc := range tests {
 		if got := expandCount(tc.weight); got != tc.want {
 			t.Errorf("expandCount(%v) = %d, want %d", tc.weight, got, tc.want)
+		}
+	}
+}
+
+func TestEmbeddedScheduleShortPrefix(t *testing.T) {
+	queries, pageSizes, namespaces, err := buildQuerySchedule("", false, 1000, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = 32
+	for worker := range 64 {
+		ops := map[string]bool{}
+		sizes := map[int32]bool{}
+		hot := 0
+		for i := range prefix {
+			ops[queries[i+worker].Op] = true
+			sizes[pageSizes[i+2*worker]] = true
+			if namespaces[i+3*worker] == 0 {
+				hot++
+			}
+		}
+		if len(ops) != 3 || len(sizes) != 3 || hot < 21 || hot > 22 {
+			t.Errorf("worker %d saw operations %v, page sizes %v, hot namespace %d/%d", worker, ops, sizes, hot, prefix)
 		}
 	}
 }

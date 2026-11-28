@@ -15,10 +15,9 @@ baseline.
 
 | Script            | Phase | Does                                                                 |
 | ----------------- | ----- | ------------------------------------------------------------------- |
-| `00-cluster.sh`   | 0     | Select + validate the target cluster (`--cluster kind\|openshift`). |
-| `01-install.sh`   | 1     | Install Results + Postgres with dedicated node + tuning. |
-| `02-load.sh`      | 2     | Parallel seed load via the API (or `BENCH_SEED_DUMP` restore, query-only). |
-| `03-benchmark.sh` | 3     | Run store/query/mixed at `--tier tier2`; validate and write JSON reports. |
+| `00-install.sh`   | 0     | Validate the OpenShift cluster or start Kind, then install Results and tune Postgres. |
+| `01-load.sh`      | 1     | Parallel seed load via the API (or `BENCH_SEED_DUMP` restore, query-only). |
+| `02-benchmark.sh` | 2     | Run store/query/mixed at `--tier tier2`; validate and write JSON reports. |
 
 `common.sh` is sourced by every phase for `--cluster` resolution and phase-budget
 timing; it is not executed directly.
@@ -29,7 +28,7 @@ for `K8S_QPS`, `K8S_BURST`, and `AUTH_DISABLE`. Edit that file and re-install to
 change API tuning; the old `BENCH_API_K8S_QPS` / `BENCH_API_K8S_BURST` overrides
 are no longer used.
 
-Phases 2 and 3 use the same `seed-large` / `seed-large-v1` dataset and namespace
+Phases 1 and 2 use the same `seed-large` / `seed-large-v1` dataset and namespace
 pool (20 on OpenShift, 50 on Kind). Keep `BENCH_COUNT` and `BENCH_NAMESPACES`
 unchanged between loading and measuring. Kind mode is a small development run;
 its reports retain the `tier2` phase label and must not become OpenShift baselines.
@@ -37,8 +36,9 @@ its reports retain the `tier2` phase label and must not become OpenShift baselin
 ## Safety: production cluster protection
 
 Benchmark operations are **destructive** (database resets, Postgres tuning, high-concurrency
-load) and must only run on ephemeral throwaway clusters. `00-cluster.sh` includes safety
-checks that refuse to proceed if the cluster looks like a production/working environment:
+load) and must only run on ephemeral throwaway clusters. Each phase checks the
+active Kubernetes context before making changes. Installation also waits for
+the OpenShift nodes to become Ready.
 
 **Blocked if detected:**
 - ❌ Tekton Results installed in `openshift-pipelines` namespace (production deployment)
@@ -48,12 +48,8 @@ checks that refuse to proceed if the cluster looks like a production/working env
 **Override:** If a cluster has production markers but is genuinely disposable, set:
 ```bash
 export BENCH_ALLOW_PRODUCTION=yes
-./00-cluster.sh
+./00-install.sh
 ```
-
-**Safe by design:** Ephemeral OpenShift clusters provisioned for benchmarking automatically
-pass all checks (domain = `*.openshiftapps.com`, no production namespaces, Results not
-pre-installed).
 
 ## Usage
 
@@ -62,14 +58,11 @@ cd test/performance/environments/openshift
 
 # Local dry run of the whole tier-2 pipeline on kind:
 export BENCH_CLUSTER=kind
-./00-cluster.sh && ./01-install.sh && ./02-load.sh && ./03-benchmark.sh
+./00-install.sh && ./01-load.sh && ./02-benchmark.sh
 
 # Real tier-2 run against a booked cluster (KUBECONFIG points at it):
 export BENCH_CLUSTER=openshift
-./00-cluster.sh
-./01-install.sh
-./02-load.sh
-./03-benchmark.sh
+./00-install.sh && ./01-load.sh && ./02-benchmark.sh
 ```
 
 ## Tunables (env)
@@ -97,8 +90,21 @@ automated external-DB installer is available under `../kind/02-install-externald
 
 ## Establishing and using baselines
 
-After your **first successful tier-2 run**, save the reports as your baseline so future
-runs have a reference to compare against (detecting regressions or confirming improvements).
+`baselines/current` is pending a validated 5–10 GB run on a booked multi-node
+OpenShift cluster. Start with a clean checkout that matches the API build and a
+fresh database. After Phase 1 and before Phase 2, measure the seeded database
+size. For bundled PostgreSQL, run the following on the benchmark context.
+
+```bash
+kubectl exec -n tekton-pipelines statefulset/tekton-results-postgres -- \
+  bash -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -Atc "SELECT pg_database_size(current_database())"'
+```
+
+Keep the measured bytes, node and volume sizes, database tuning, and benchmark
+settings with the capture. Phase 2 records the deployed API image in each
+report and validates that each mode has successful samples and zero operation
+errors. Verify the API build commit and workload metadata before promotion.
 
 ### Save your first baseline
 
@@ -131,42 +137,30 @@ The naming convention is `<tier>-<dataset-version>-<commit>.json`:
 
 ### Compare future runs against the baseline
 
-After making a change (e.g., adding DB indexes, optimizing queries), re-run the benchmark
-and compare:
+After a change, provision a fresh database, load the same seed dataset, and run
+the same benchmark profile. Prior writes from the same mode cause duplicate
+create errors. Compare the new report against the matching baseline.
 
 ```bash
-# Re-run the benchmark
-cd test/performance/environments/openshift
-./03-benchmark.sh
-
-# Compare against your baseline
-cd ../..
-BASELINE_COMMIT=<the-sha-from-your-baseline-filename>
-
-go run ./benchmark compare \
-  baselines/current/tier2-seed-large-v1-${BASELINE_COMMIT}.json \
-  output/tier2/query.json
+go run ./test/performance/benchmark compare \
+  test/performance/baselines/current/tier2-seed-large-v1-"${BASELINE_COMMIT}".json \
+  test/performance/output/tier2/query.json
 ```
 
-The `compare` tool prints deltas for each metric (`p99_ms`, `throughput_per_sec`) and
-**exits non-zero** if any metric regressed beyond the threshold (default ±10%). This
-exit code makes it usable in CI gates and the milestone comparison process.
+`BASELINE_COMMIT` is the short SHA from the baseline filename. The gate exits
+nonzero on missing or failed samples, mismatched workloads, or p99 and
+throughput regressions beyond the default 10% threshold. Tune that threshold
+after repeat OpenShift captures establish run-to-run variance.
 
-Example output:
-```
-Comparing baseline vs candidate (mode=query, threshold=10.0%)
+### Milestone gates
 
-Metric                        Baseline    Candidate   Delta      Status
-list_records.p99_ms          234.5       198.2       -15.5%     IMPROVED ✓
-get_result.p99_ms            45.2        47.1        +4.2%      OK
-throughput_per_sec           1250        1180        -5.6%      OK
+Keep the validated before and after reports in
+`baselines/<milestone>/<tier>-<dataset-version>-<commit>-<mode>.json`, for
+example `baselines/indexing-07/tier2-seed-large-v1-abc1234-query.json`.
 
-No regressions detected.
-```
-
-### Promoting baselines to the milestone tree
-
-Once a baseline is validated and becomes the reference for a milestone gate (e.g.,
-before/after an indexing change), promote it to the committed milestone tree. See
-[`../../results/README.md`](../../results/README.md) for the milestone gate process and
-layout (`results/<milestone>/<tier>-<dataset-version>-<commit>.json`).
+| Milestone group | Phases | Expected result |
+| --- | --- | --- |
+| Indexing | 07–10 | Lower query p99 and no store regression |
+| Label selector | 11–13 | Lower label-list p99 and no store regression |
+| Kubernetes-style API | 14–16 | New API within its p99 target and stable existing modes |
+| Generic storage | — | No regression against the PostgreSQL baseline |

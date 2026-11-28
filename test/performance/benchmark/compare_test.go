@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -27,11 +28,12 @@ import (
 func mkReport(mode, hash string, throughput float64, p99 map[string]float64) *report.Report {
 	byOp := make(map[string]report.OpReport, len(p99))
 	for k, v := range p99 {
-		byOp[k] = report.OpReport{P99MS: v}
+		byOp[k] = report.OpReport{Count: 10, P99MS: v}
 	}
 	return &report.Report{
-		Meta:    report.Meta{Mode: mode, DatasetHash: hash},
-		Metrics: report.Metrics{ThroughputPerSec: throughput, ByOp: byOp},
+		SchemaVersion: report.SchemaVersion,
+		Meta:          report.Meta{Mode: mode, DatasetVersion: "seed-large-v1", DatasetHash: hash, Tier: "tier2"},
+		Metrics:       report.Metrics{ThroughputPerSec: throughput, ByOp: byOp, TotalOps: int64(10 * len(byOp))},
 	}
 }
 
@@ -95,7 +97,10 @@ func TestCompareReportsRegressions(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			c := compareReports(tc.baseline, tc.candidate, tc.threshold)
+			c, err := compareReports(tc.baseline, tc.candidate, tc.threshold)
+			if err != nil {
+				t.Fatal(err)
+			}
 			got := len(c.regressions()) > 0
 			if got != tc.wantRegression {
 				t.Errorf("compareReports() regression = %v, want %v (deltas: %+v)", got, tc.wantRegression, c.Deltas)
@@ -104,79 +109,95 @@ func TestCompareReportsRegressions(t *testing.T) {
 	}
 }
 
-func TestCompareReportsWarnings(t *testing.T) {
+func TestCompareRejectsIncomparableReports(t *testing.T) {
 	tests := []struct {
-		name        string
-		baseline    *report.Report
-		candidate   *report.Report
-		wantWarning string
+		name      string
+		baseline  *report.Report
+		candidate *report.Report
+		wantError string
 	}{
 		{
-			name:        "mode mismatch",
-			baseline:    mkReport("query", "h1", 100, map[string]float64{"list": 50}),
-			candidate:   mkReport("mixed", "h1", 100, map[string]float64{"list": 50}),
-			wantWarning: "mode differs",
+			name:      "mode mismatch",
+			baseline:  mkReport("query", "h1", 100, map[string]float64{"list": 50}),
+			candidate: mkReport("mixed", "h1", 100, map[string]float64{"list": 50}),
+			wantError: "mode differs",
 		},
 		{
-			name:        "dataset hash mismatch",
-			baseline:    mkReport("query", "h1", 100, map[string]float64{"list": 50}),
-			candidate:   mkReport("query", "h2", 100, map[string]float64{"list": 50}),
-			wantWarning: "dataset hash differs",
+			name:      "dataset hash mismatch",
+			baseline:  mkReport("query", "h1", 100, map[string]float64{"list": 50}),
+			candidate: mkReport("query", "h2", 100, map[string]float64{"list": 50}),
+			wantError: "dataset differs",
 		},
 		{
-			name:        "op only in candidate",
-			baseline:    mkReport("query", "h1", 100, map[string]float64{"list": 50}),
-			candidate:   mkReport("query", "h1", 100, map[string]float64{"list": 50, "get": 5}),
-			wantWarning: `operation "get" present in candidate but not baseline`,
+			name:      "op only in candidate",
+			baseline:  mkReport("query", "h1", 100, map[string]float64{"list": 50}),
+			candidate: mkReport("query", "h1", 100, map[string]float64{"list": 50, "get": 5}),
+			wantError: "operation sets differ",
 		},
 		{
-			name:        "op only in baseline",
-			baseline:    mkReport("query", "h1", 100, map[string]float64{"list": 50, "get": 5}),
-			candidate:   mkReport("query", "h1", 100, map[string]float64{"list": 50}),
-			wantWarning: `operation "get" present in baseline but not candidate`,
+			name:      "op only in baseline",
+			baseline:  mkReport("query", "h1", 100, map[string]float64{"list": 50, "get": 5}),
+			candidate: mkReport("query", "h1", 100, map[string]float64{"list": 50}),
+			wantError: "operation sets differ",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			c := compareReports(tc.baseline, tc.candidate, 0.10)
-			if !containsWarning(c.Warnings, tc.wantWarning) {
-				t.Errorf("compareReports() warnings = %v, want one containing %q", c.Warnings, tc.wantWarning)
+			if _, err := compareReports(tc.baseline, tc.candidate, 0.10); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("compareReports() error = %v, want %q", err, tc.wantError)
 			}
 		})
 	}
 }
 
-// TestCompareReportsOnlyOpDoesNotRegress guards that a candidate-only op produces a
-// warning but never a regression (there is no baseline to measure it against).
-func TestCompareReportsOnlyOpDoesNotRegress(t *testing.T) {
-	baseline := mkReport("query", "h1", 100, map[string]float64{"list": 50})
-	candidate := mkReport("query", "h1", 100, map[string]float64{"list": 50, "get": 9999})
-	c := compareReports(baseline, candidate, 0.10)
-	if regs := c.regressions(); len(regs) != 0 {
-		t.Errorf("candidate-only op flagged as regression: %+v", regs)
+func TestCompareRejectsFailedOrInvalidRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*report.Report)
+	}{
+		{"failed operations at double throughput", func(rep *report.Report) {
+			rep.Metrics.TotalErrors = rep.Metrics.TotalOps
+			rep.Metrics.ThroughputPerSec *= 2
+		}},
+		{"no operation samples", func(rep *report.Report) { rep.Metrics.ByOp = nil }},
+		{"no dataset hash", func(rep *report.Report) { rep.Meta.DatasetHash = "" }},
+		{"different tier", func(rep *report.Report) { rep.Meta.Tier = "tier1" }},
+		{"different query schedule", func(rep *report.Report) { rep.Config.QueryHash = "different" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := mkReport("query", "h1", 100, map[string]float64{"list": 50})
+			candidate := mkReport("query", "h1", 100, map[string]float64{"list": 50})
+			tc.change(candidate)
+			if _, err := compareReports(baseline, candidate, 0.10); err == nil {
+				t.Fatal("invalid comparison accepted")
+			}
+		})
+	}
+}
+
+func TestCompareRejectsInvalidThreshold(t *testing.T) {
+	rep := mkReport("query", "h1", 100, map[string]float64{"list": 50})
+	for _, threshold := range []float64{-1, math.NaN(), math.Inf(1)} {
+		if _, err := compareReports(rep, rep, threshold); err == nil {
+			t.Errorf("accepted threshold %v", threshold)
+		}
 	}
 }
 
 func TestWriteComparison(t *testing.T) {
 	baseline := mkReport("query", "h1", 100, map[string]float64{"list": 50})
-	candidate := mkReport("mixed", "h1", 80, map[string]float64{"list": 60})
-	c := compareReports(baseline, candidate, 0.10)
+	candidate := mkReport("query", "h1", 80, map[string]float64{"list": 60})
+	c, err := compareReports(baseline, candidate, 0.10)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var sb strings.Builder
 	writeComparison(&sb, c)
 	out := sb.String()
-	for _, want := range []string{"warning: mode differs", "throughput_per_sec", "list.p99_ms", "REGRESSION"} {
+	for _, want := range []string{"throughput_per_sec", "list.p99_ms", "REGRESSION"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("writeComparison() output missing %q:\n%s", want, out)
 		}
 	}
-}
-
-func containsWarning(warnings []string, substr string) bool {
-	for _, w := range warnings {
-		if strings.Contains(w, substr) {
-			return true
-		}
-	}
-	return false
 }
