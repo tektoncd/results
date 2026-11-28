@@ -49,6 +49,7 @@ type RunConfig struct {
 	Tier        string
 	DBBackend   string
 	ServerImage string
+	OutputPath  string
 }
 
 // bindCommon registers the shared flags on cmd and wires their defaults from the
@@ -74,6 +75,7 @@ func bindCommon(cmd *cobra.Command, cfg *RunConfig) {
 	f.StringVar(&cfg.Tier, "tier", "tier1", "environment tier label for the report")
 	f.StringVar(&cfg.DBBackend, "db-type", envOr("BENCH_DB_TYPE", "local"), "database backend label: local|external (env BENCH_DB_TYPE)")
 	f.StringVar(&cfg.ServerImage, "server-image", os.Getenv("BENCH_SERVER_IMAGE"), "server image tag for the report (env BENCH_SERVER_IMAGE)")
+	f.StringVar(&cfg.OutputPath, "output", "", "output file; reports also go to stdout")
 }
 
 // clientConfig extracts the connection settings.

@@ -112,9 +112,18 @@ func runTimed(ctx context.Context, concurrency int, duration time.Duration, fn t
 
 // observe times fn, records the latency and result under op, and returns the
 // error so callers can chain (e.g. etag updates).
-func observe(m *metrics.MetricSet, op string, fn func() error) error {
+func observe(ctx context.Context, m *metrics.MetricSet, op string, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	start := time.Now()
 	err := fn()
-	m.Observe(op, time.Since(start), err)
+	completed := time.Now()
+	// Only record calls that completed inside the measurement window. The
+	// transport can observe the deadline before the context timer fires.
+	deadline, timed := ctx.Deadline()
+	if ctx.Err() == nil && (!timed || completed.Before(deadline)) {
+		m.Observe(op, completed.Sub(start), err)
+	}
 	return err
 }

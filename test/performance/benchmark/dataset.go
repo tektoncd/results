@@ -25,14 +25,14 @@ import (
 	"github.com/tektoncd/results/test/performance/generator"
 )
 
-// The seed and live streams draw UIDs from disjoint UUIDv5 spaces and disjoint
-// counter offsets so a mixed run's writes can never collide with the seed data
-// the readers query. See generator.UIDPartition.
+// Each write mode uses a distinct UUIDv5 space. Both write modes use namespaces
+// separate from the seed so read queries only return seed records.
 const liveUIDOffset = 1 << 32
 
 var (
-	seedUIDSpace = uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	liveUIDSpace = uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	seedPartition  = uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	storePartition = uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	mixedPartition = uuid.MustParse("33333333-3333-3333-3333-333333333333")
 
 	// datasetWindow is a fixed absolute span; timestamps never use time.Now so
 	// generated content stays byte-stable across runs and machines.
@@ -67,19 +67,21 @@ func buildNamespaces(n int) []string {
 	return ns
 }
 
-// datasetConfig builds the canonical generator config. When live is true the
-// UIDs come from the live partition (used by mixed writers); otherwise from the
-// seed partition (used by the loader and read golden answers).
-func datasetConfig(cfg *RunConfig, live bool) generator.Config {
-	uids := generator.UIDPartition{Space: seedUIDSpace, Offset: 0}
-	if live {
-		uids = generator.UIDPartition{Space: liveUIDSpace, Offset: liveUIDOffset}
+// datasetConfig builds the canonical generator config for the requested partition.
+func datasetConfig(cfg *RunConfig, partition uuid.UUID) generator.Config {
+	uids := generator.UIDPartition{Space: partition}
+	namespaces := buildNamespaces(cfg.Namespaces)
+	if partition != seedPartition {
+		uids.Offset = liveUIDOffset
+		for i := range namespaces {
+			namespaces[i] = "live-" + namespaces[i]
+		}
 	}
 	return generator.Config{
 		Seed:          cfg.Seed,
 		Version:       cfg.DatasetVersion,
 		Count:         cfg.Count,
-		Namespaces:    buildNamespaces(cfg.Namespaces),
+		Namespaces:    namespaces,
 		LabelPool:     defaultLabelPool(),
 		Outcomes:      generator.DefaultOutcomeRatios(),
 		TimeWindow:    datasetWindow,
@@ -88,9 +90,9 @@ func datasetConfig(cfg *RunConfig, live bool) generator.Config {
 	}
 }
 
-// newGenerator builds a generator for the seed or live stream.
-func newGenerator(cfg *RunConfig, live bool) (*generator.Generator, error) {
-	return generator.New(datasetConfig(cfg, live), nil)
+// newGenerator builds a generator for one dataset partition.
+func newGenerator(cfg *RunConfig, partition uuid.UUID) (*generator.Generator, error) {
+	return generator.New(datasetConfig(cfg, partition), nil)
 }
 
 // contentHash returns the deterministic DatasetDefinition content hash for g.

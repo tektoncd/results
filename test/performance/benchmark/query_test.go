@@ -108,7 +108,7 @@ func TestQueryCommandCompletion(t *testing.T) {
 				"query", "--server-addr", https.URL, "--server-name", "127.0.0.1",
 				"--cert", certPath, "--token", tokenPath,
 				"--transport", tt.transport, "--count", strconv.Itoa(tt.count),
-				"--concurrency", strconv.Itoa(tt.concurrency),
+				"--concurrency", strconv.Itoa(tt.concurrency), "--legacy-queries",
 			}
 			if tt.duration > 0 {
 				args = append(args, "--duration", strconv.Itoa(tt.duration))
@@ -128,6 +128,11 @@ func TestQueryCommandCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tt.duration > 0 {
+				for op, samples := range got.Metrics.ByOp {
+					if samples.Errors != 0 {
+						t.Errorf("timed query %s exit codes: %v", op, samples.ExitCodes)
+					}
+				}
 				if got.Metrics.TotalOps <= int64(2*tt.count) {
 					t.Errorf("timed query stopped at the count limit: %d page requests", got.Metrics.TotalOps)
 				}
