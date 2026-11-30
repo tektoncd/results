@@ -53,7 +53,9 @@
 
 These values can also be set in the config file located in the `config/env/config` directory.
 
-`AUTH_TOKEN_AUDIENCES` replaces the audience the Kubernetes API server checks tokens against, it does not add to it. The Tekton Results watcher authenticates with a token for the cluster's default audience, so a list that leaves the default audience out makes the API server reject the watcher and nothing gets stored. Always include the default audience in the list. You can find it in the `aud` claim of any service account token from the cluster, or in the `--api-audiences` flag of the kube-apiserver; for most clusters it is `https://kubernetes.default.svc`.
+`AUTH_TOKEN_AUDIENCES` replaces the audience the Kubernetes API server checks tokens against, it does not add to it. The Tekton Results watcher authenticates with a token for the cluster's default audience, so a list that leaves the default audience out makes the API server reject the watcher and nothing gets stored. Always include the default audience in the list. You can find it in the `aud` claim of the watcher's default auto-mounted service account token (a projected token may only carry its own custom audience), or in the `--api-audiences` flag of the kube-apiserver; for most clusters it is `https://kubernetes.default.svc`.
+
+The API reads this setting at startup, so restart the Tekton Results API deployment after changing `AUTH_TOKEN_AUDIENCES`.
 
 Values derived from Postgres DSN
 

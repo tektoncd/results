@@ -227,9 +227,10 @@ func TestRBACTokenAudiences(t *testing.T) {
 	// accepted by an authenticator that is not audience aware and returns no
 	// audiences.
 	tokenAudiences := map[string][]string{
-		"results-token": {"tekton-results"},
-		"default-token": {"https://kubernetes.default.svc"},
-		"unaware-token": nil,
+		"results-token":  {"tekton-results"},
+		"default-token":  {"https://kubernetes.default.svc"},
+		"unaware-token":  nil,
+		"disjoint-token": {"https://other.example.com"},
 	}
 	var requested [][]string
 	k8s := fake.NewSimpleClientset()
@@ -239,6 +240,15 @@ func TestRBACTokenAudiences(t *testing.T) {
 		audiences, ok := tokenAudiences[tr.Spec.Token]
 		if !ok {
 			tr.Status = authnv1.TokenReviewStatus{Authenticated: false}
+			return true, tr, nil
+		}
+		if tr.Spec.Token == "disjoint-token" {
+			// authenticated, but for audiences that were not requested
+			tr.Status = authnv1.TokenReviewStatus{
+				Authenticated: true,
+				Audiences:     audiences,
+				User:          authnv1.UserInfo{Username: "authorized"},
+			}
 			return true, tr, nil
 		}
 		var common []string
@@ -282,6 +292,7 @@ func TestRBACTokenAudiences(t *testing.T) {
 		{name: "results audience, default token", audiences: []string{"tekton-results"}, token: "default-token", want: codes.Unauthenticated},
 		{name: "both audiences, default token", audiences: []string{"tekton-results", "https://kubernetes.default.svc"}, token: "default-token", want: codes.OK},
 		{name: "results audience, authenticator not audience aware", audiences: []string{"tekton-results"}, token: "unaware-token", want: codes.Unauthenticated},
+		{name: "results audience, authenticated for a disjoint audience", audiences: []string{"tekton-results"}, token: "disjoint-token", want: codes.Unauthenticated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requested = nil
