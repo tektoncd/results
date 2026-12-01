@@ -41,8 +41,9 @@ type mixedParams struct {
 // return stable golden answers uncontaminated by concurrent writes, and writers
 // never contend on the same Result. Writers pull distinct live indices via an
 // atomic counter (each index, and thus each Result, handled once).
-func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Generator, p mixedParams) *metrics.MetricSet {
+func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Generator, p mixedParams) (*metrics.MetricSet, *sendLog) {
 	writers, readers := splitWorkers(p.Concurrency, p.ReadRatio, p.WriteRatio)
+	log := &sendLog{}
 
 	runCtx := ctx
 	if p.Duration > 0 {
@@ -51,7 +52,7 @@ func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Ge
 		defer cancel()
 	}
 
-	readerCtx, stopReaders := context.WithCancel(runCtx)
+	readerScheduleCtx, stopReaders := context.WithCancel(runCtx)
 	defer stopReaders()
 
 	var writerWG, readerWG sync.WaitGroup
@@ -86,7 +87,10 @@ func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Ge
 					ws.Observe("generate", 0, err)
 					continue
 				}
-				storeInstance(runCtx, gc, inst, updateCountFor(i), ws)
+				// The deadline stops new work from being dispatched. An instance
+				// already assigned to this worker must finish on the parent context
+				// so a timer cannot leave a partially written Result.
+				log.add(storeInstance(ctx, gc, inst, ws))
 			}
 		}()
 	}
@@ -101,10 +105,12 @@ func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Ge
 			defer readerWG.Done()
 			rs := metrics.NewMetricSet()
 			addSet(rs)
-			for iter := 0; readerCtx.Err() == nil; iter++ {
+			for iter := 0; readerScheduleCtx.Err() == nil; iter++ {
 				q := queries[iter%len(queries)]
 				ns := namespaces[(readerID+iter)%len(namespaces)]
-				runQuery(readerCtx, l, q, ns, p.PageSize, rs)
+				// The schedule deadline stops new queries. A query already in
+				// progress finishes on the parent context.
+				runQuery(ctx, l, q, ns, p.PageSize, rs)
 			}
 		}(r)
 	}
@@ -120,7 +126,7 @@ func runMixed(ctx context.Context, gc pb.ResultsClient, live, seed *generator.Ge
 	for _, s := range sets {
 		total.Merge(s)
 	}
-	return total
+	return total, log
 }
 
 // splitWorkers divides a worker budget between readers and writers by ratio,

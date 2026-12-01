@@ -49,7 +49,7 @@ func loadSeed(ctx context.Context, gc pb.ResultsClient, cfg *RunConfig) (*metric
 			return
 		}
 		// One update finalizes the pending record to its terminal state.
-		log.add(storeInstance(ctx, gc, inst, 1, m))
+		log.add(storeInstance(ctx, gc, inst, m))
 	})
 	return m, def, log, nil
 }
@@ -58,10 +58,9 @@ func loadSeed(ctx context.Context, gc pb.ResultsClient, cfg *RunConfig) (*metric
 // PipelineRun, or children failed. Tolerated errors are already normalized in
 // the send log.
 func summarizeSeedLoad(log *sendLog) *report.SeedLoadMetrics {
-	log.mu.Lock()
-	defer log.mu.Unlock()
-	summary := &report.SeedLoadMetrics{TotalInstances: len(log.entries)}
-	for _, entry := range log.entries {
+	entries := log.Entries()
+	summary := &report.SeedLoadMetrics{TotalInstances: len(entries)}
+	for _, entry := range entries {
 		for _, code := range entry.Codes {
 			if code != codes.OK.String() {
 				summary.FailedInstances++
