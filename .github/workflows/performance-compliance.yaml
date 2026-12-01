@@ -1,0 +1,70 @@
+name: Tier-1 performance compliance
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SHELL: /bin/bash
+  GOPATH: ${{ github.workspace }}
+  GO111MODULE: on
+  KIND_CLUSTER_NAME: tekton-results
+
+jobs:
+  tier1-compliance:
+    name: Tier-1 compliance smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: ${{ github.workspace }}/src/github.com/tektoncd/results
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          cache-dependency-path: src/github.com/tektoncd/results/go.sum
+          go-version-file: src/github.com/tektoncd/results/go.mod
+
+      - name: Install cluster tools
+        run: |
+          curl -L https://github.com/ko-build/ko/releases/download/v0.15.4/ko_0.15.4_Linux_x86_64.tar.gz | tar xzf - ko
+          chmod +x ./ko
+          sudo mv ko /usr/local/bin
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/kubectl
+
+      - name: Create Tier-1 environment
+        working-directory: ${{ github.workspace }}/src/github.com/tektoncd/results
+        run: |
+          ./test/performance/environments/kind/00-kind-up.sh
+          ./test/performance/environments/kind/01-install-localdb.sh
+
+      - name: Run benchmark and compliance smoke tests
+        working-directory: ${{ github.workspace }}/src/github.com/tektoncd/results
+        env:
+          SMOKE_OUTPUT_DIR: ${{ runner.temp }}/performance-compliance
+        run: ./test/performance/environments/kind/03-smoke.sh
+
+      - name: Upload benchmark and compliance evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tier1-performance-compliance-${{ github.run_id }}
+          path: ${{ runner.temp }}/performance-compliance
+          if-no-files-found: warn
+          retention-days: 14

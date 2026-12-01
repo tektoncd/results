@@ -18,10 +18,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"io"
-	"slices"
-	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"knative.dev/pkg/apis"
@@ -36,6 +33,7 @@ import (
 	"github.com/tektoncd/results/pkg/watcher/convert"
 	pb "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
 	"github.com/tektoncd/results/test/performance/generator"
+	"github.com/tektoncd/results/test/performance/manifest"
 	"github.com/tektoncd/results/test/performance/metrics"
 )
 
@@ -51,47 +49,29 @@ const (
 // sendLogEntry is the actual record of what the store driver wrote for one
 // instance. It joins 1:1 with generator.DatasetDefinition on UID so callers can
 // verify the store faithfully persisted the golden dataset.
-type sendLogEntry struct {
-	Index        int      `json:"index"`
-	UID          string   `json:"uid"`
-	ResultName   string   `json:"result_name"`
-	RecordName   string   `json:"record_name"`
-	ChildRecords []string `json:"child_records"`
-	UpdateCount  int      `json:"update_count"`
-	Codes        []string `json:"codes"`
-}
+type sendLogEntry = manifest.Entry
 
 // sendLog is a concurrency-safe collector of send-log entries.
 type sendLog struct {
-	mu      sync.Mutex
-	entries []sendLogEntry
+	manifest.Log
 }
 
 func (l *sendLog) add(e sendLogEntry) {
-	l.mu.Lock()
-	l.entries = append(l.entries, e)
-	l.mu.Unlock()
+	l.Add(e)
 }
 
 // write emits the send log as indented JSON, ordered by instance index so the
 // output is stable across runs regardless of worker scheduling.
 func (l *sendLog) write(w io.Writer) error {
-	l.mu.Lock()
-	entries := make([]sendLogEntry, len(l.entries))
-	copy(entries, l.entries)
-	l.mu.Unlock()
-
-	slices.SortFunc(entries, func(a, b sendLogEntry) int { return a.Index - b.Index })
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(entries)
+	return l.Write(w)
 }
 
 // storeInstance replays the watcher write lifecycle for one instance over gRPC:
 // ensure the parent Result, create the top-level Record in a pending state, apply
 // 1-3 terminal-progression updates (etag-chained), update the Result summary, and
 // create the child TaskRun records. Every RPC is timed into m by op name.
-func storeInstance(ctx context.Context, gc pb.ResultsClient, inst *generator.Instance, updates int, m *metrics.MetricSet) sendLogEntry {
+func storeInstance(ctx context.Context, gc pb.ResultsClient, inst *generator.Instance, m *metrics.MetricSet) sendLogEntry {
+	updates := inst.UpdateCount
 	entry := sendLogEntry{
 		Index:        inst.Index,
 		UID:          inst.UID,
@@ -111,11 +91,11 @@ func storeInstance(ctx context.Context, gc pb.ResultsClient, inst *generator.Ins
 				Summary: recordSummary(inst, pb.RecordSummary_UNKNOWN),
 			},
 		})
+		if status.Code(e) == codes.AlreadyExists {
+			return nil
+		}
 		return e
 	})
-	if status.Code(err) == codes.AlreadyExists {
-		err = nil
-	}
 	record(err)
 
 	// 2. Create the top-level Record in a pending state, then apply the terminal
@@ -144,8 +124,7 @@ func storeInstance(ctx context.Context, gc pb.ResultsClient, inst *generator.Ins
 			continue
 		}
 		if current == nil {
-			// The create failed; nothing to update against.
-			record(status.Error(codes.FailedPrecondition, "no record to update"))
+			// The create failed, so no update RPC is issued.
 			continue
 		}
 		current.Data = data
@@ -185,11 +164,11 @@ func storeInstance(ctx context.Context, gc pb.ResultsClient, inst *generator.Ins
 				Parent: inst.ResultName,
 				Record: &pb.Record{Name: name, Data: data},
 			})
+			if status.Code(e) == codes.AlreadyExists {
+				return nil
+			}
 			return e
 		})
-		if status.Code(err) == codes.AlreadyExists {
-			err = nil
-		}
 		record(err)
 	}
 
@@ -255,11 +234,4 @@ func stagedPipelineRuns(terminal *tektonv1.PipelineRun, updates int) []*tektonv1
 	}
 	stages = append(stages, terminal)
 	return stages
-}
-
-// updateCountFor derives a deterministic number of record updates (1-3) for an
-// instance. It does not affect golden answers (only the final state persists) but
-// keeps the write volume reproducible across runs.
-func updateCountFor(index int) int {
-	return 1 + index%3
 }

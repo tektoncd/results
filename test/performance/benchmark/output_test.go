@@ -134,3 +134,46 @@ func TestPrintSendLog(t *testing.T) {
 		t.Errorf("send log = %+v, want entries ordered by index", got)
 	}
 }
+
+func TestEmitSendLogWritesFile(t *testing.T) {
+	log := &sendLog{}
+	log.add(sendLogEntry{Index: 0, UID: "a", Codes: []string{"OK"}})
+	path := t.TempDir() + "/send-log.json"
+	if err := emitSendLog(log, false, path); err != nil {
+		t.Fatalf("emitSendLog() = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() = %v", err)
+	}
+	var got []sendLogEntry
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("send log is not valid JSON: %v", err)
+	}
+	if len(got) != 1 || got[0].UID != "a" {
+		t.Fatalf("send log = %+v, want UID a", got)
+	}
+}
+
+func TestDatasetCommandLiveUsesDisjointUIDs(t *testing.T) {
+	run := func(args ...string) generator.DatasetDefinition {
+		t.Helper()
+		cmd := newRootCmd()
+		cmd.SetArgs(args)
+		stdout, err := captureStdout(t, func() error { return cmd.ExecuteContext(context.Background()) })
+		if err != nil {
+			t.Fatalf("dataset: %v", err)
+		}
+		var definition generator.DatasetDefinition
+		if err := json.Unmarshal(stdout, &definition); err != nil {
+			t.Fatalf("decoding dataset: %v", err)
+		}
+		return definition
+	}
+
+	seed := run("dataset", "--count", "1")
+	live := run("dataset", "--count", "1", "--live")
+	if seed.Instances[0].UID == live.Instances[0].UID {
+		t.Fatalf("seed and live UID = %q, want disjoint ranges", seed.Instances[0].UID)
+	}
+}
