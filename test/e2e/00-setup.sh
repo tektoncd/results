@@ -17,7 +17,14 @@ set -e
 
 export KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-"tekton-results"}
 
+export KIND_HOST_PORT=${KIND_HOST_PORT:-"8080"}
+
+if ! [[ ${KIND_HOST_PORT} =~ ^[1-9][0-9]{0,4}$ ]] || (( KIND_HOST_PORT > 65535 )); then
+    echo "KIND_HOST_PORT must be a decimal port from 1 to 65535" >&2
+    exit 1
+fi
+
 ROOT="$(git rev-parse --show-toplevel)"
 
-kind create cluster --verbosity 3 --config "${ROOT}/test/e2e/kind-cluster.yaml" --name=${KIND_CLUSTER_NAME} --wait=60s
-kind export kubeconfig
+config="$(sed "s/\${KIND_HOST_PORT}/${KIND_HOST_PORT}/" "${ROOT}/test/e2e/kind-cluster.yaml")"
+kind create cluster --verbosity 3 --config=- --name="${KIND_CLUSTER_NAME}" --wait=60s <<< "${config}"
