@@ -97,7 +97,9 @@ func runTimed(ctx context.Context, concurrency int, duration time.Duration, fn t
 			defer wg.Done()
 			m := sets[w]
 			for iter := 0; runCtx.Err() == nil; iter++ {
-				fn(runCtx, w, iter, m)
+				// The timed context controls scheduling only. Work already
+				// dispatched should finish unless the parent context is canceled.
+				fn(ctx, w, iter, m)
 			}
 		}(w)
 	}

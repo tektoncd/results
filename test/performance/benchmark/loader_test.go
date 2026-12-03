@@ -155,13 +155,15 @@ func TestLoadSeedChildErrorsReport(t *testing.T) {
 			if err := json.Unmarshal(stdout, &got); err != nil {
 				t.Fatalf("decoding load report: %v", err)
 			}
-			if got.Metrics.TotalErrors != 1 || got.Metrics.TotalOps != 18 {
-				t.Errorf("reported API metrics = %d/%d errors, want 1/18", got.Metrics.TotalErrors, got.Metrics.TotalOps)
-			}
+			wantErrors := int64(1)
 			want := &report.SeedLoadMetrics{TotalInstances: 3, FailedInstances: 1, ErrorRatePercent: 100 * (1.0 / float64(cfg.Count))}
 			if code == codes.AlreadyExists {
+				wantErrors = 0
 				want.FailedInstances = 0
 				want.ErrorRatePercent = 0
+			}
+			if got.Metrics.TotalErrors != wantErrors || got.Metrics.TotalOps != 18 {
+				t.Errorf("reported API metrics = %d/%d errors, want %d/18", got.Metrics.TotalErrors, got.Metrics.TotalOps, wantErrors)
 			}
 			if diff := cmp.Diff(want, got.Metrics.SeedLoad); diff != "" {
 				t.Errorf("reported seed-load summary mismatch (-want +got):\n%s", diff)

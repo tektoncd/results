@@ -3,7 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,6 +40,19 @@ type RESTClient interface {
 type restClient struct {
 	httpClient *http.Client
 	url        *url.URL
+}
+
+// HTTPError preserves the response status returned by the REST API.
+type HTTPError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Status != "" {
+		return e.Status
+	}
+	return http.StatusText(e.StatusCode)
 }
 
 // NewRESTClient creates a new REST client.
@@ -151,14 +163,13 @@ func (c *restClient) send(ctx context.Context, method, path string, in, out prot
 	if err != nil {
 		return err
 	}
-
-	if res.StatusCode != http.StatusOK {
-		return errors.New(http.StatusText(res.StatusCode))
-	}
-
 	defer func() {
 		_ = res.Body.Close()
 	}()
+
+	if res.StatusCode != http.StatusOK {
+		return &HTTPError{StatusCode: res.StatusCode, Status: http.StatusText(res.StatusCode)}
+	}
 	b, err = io.ReadAll(res.Body)
 	if err != nil {
 		return err
