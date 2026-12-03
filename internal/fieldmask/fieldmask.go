@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+
 	jsoniter "github.com/json-iterator/go"
 	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
@@ -185,8 +187,11 @@ func (fm FieldMask) FilterJSON(json []byte, path []string) (out map[string]any) 
 
 // FromMetadata gets all the filter definitions from gRPC metadata.
 func FromMetadata(md metadata.MD) FieldMask {
+	return fromMaskValues(md.Get(key))
+}
+
+func fromMaskValues(masks []string) FieldMask {
 	fm := &fieldmaskpb.FieldMask{}
-	masks := md.Get(key)
 	for _, mask := range masks {
 		paths := strings.Split(mask, ",")
 		for _, path := range paths {
@@ -228,5 +233,20 @@ func UnaryServerInterceptor(enabled *atomic.Bool) grpc.UnaryServerInterceptor {
 		fm := FromMetadata(md)
 		fm.Filter(message)
 		return resp, err
+	}
+}
+
+// ForwardResponseFilter preserves response selection for direct Results gateway calls.
+// Legacy Logs still runs its native interceptors and must not be filtered again.
+func ForwardResponseFilter(enabled *atomic.Bool) func(context.Context, http.ResponseWriter, proto.Message) error {
+	return func(ctx context.Context, _ http.ResponseWriter, message proto.Message) error {
+		method, _ := runtime.RPCMethod(ctx)
+		if message == nil || !enabled.Load() || !strings.HasPrefix(method, "/tekton.results.v1alpha2.Results/") {
+			return nil
+		}
+		if masks := metadata.ValueFromIncomingContext(ctx, key); len(masks) > 0 {
+			fromMaskValues(masks).Filter(message)
+		}
+		return nil
 	}
 }
