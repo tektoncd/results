@@ -55,6 +55,14 @@ func PrintProto(w io.Writer, m proto.Message, format string) error {
 		if err := tw.Flush(); err != nil {
 			return err
 		}
+		// Surface the next page token so users can paginate with --page.
+		if lp, ok := m.(interface{ GetNextPageToken() string }); ok {
+			if token := lp.GetNextPageToken(); token != "" {
+				if _, err := fmt.Fprintf(w, "\nNextPageToken: %s\n", token); err != nil {
+					return err
+				}
+			}
+		}
 	case "textproto":
 		opts := prototext.MarshalOptions{
 			Multiline: true,
