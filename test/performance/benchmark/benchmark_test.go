@@ -38,7 +38,7 @@ func testRunConfig() *RunConfig {
 }
 
 func TestStagedPipelineRuns(t *testing.T) {
-	g, err := newGenerator(testRunConfig(), false)
+	g, err := newGenerator(testRunConfig(), seedPartition)
 	if err != nil {
 		t.Fatalf("newGenerator: %v", err)
 	}
@@ -143,24 +143,33 @@ func TestListerPicker(t *testing.T) {
 	}
 }
 
-func TestSeedLiveUIDsDisjoint(t *testing.T) {
+func TestDatasetPartitionsDisjoint(t *testing.T) {
 	cfg := testRunConfig()
-	seed, err := newGenerator(cfg, false)
+	seed, err := newGenerator(cfg, seedPartition)
 	if err != nil {
 		t.Fatalf("seed generator: %v", err)
 	}
-	live, err := newGenerator(cfg, true)
+	store, err := newGenerator(cfg, storePartition)
 	if err != nil {
 		t.Fatalf("live generator: %v", err)
 	}
 
+	mixed, err := newGenerator(cfg, mixedPartition)
+	if err != nil {
+		t.Fatalf("mixed generator: %v", err)
+	}
 	seen := map[string]bool{}
+	seedNamespaces := map[string]bool{}
 	for _, inst := range seed.Stream() {
 		seen[inst.UID] = true
+		seedNamespaces[inst.Namespace] = true
 	}
-	for _, inst := range live.Stream() {
-		if seen[inst.UID] {
-			t.Fatalf("live UID %q collides with seed range", inst.UID)
+	for _, g := range []*generator.Generator{store, mixed} {
+		for _, inst := range g.Stream() {
+			if seen[inst.UID] || seedNamespaces[inst.Namespace] {
+				t.Fatalf("write partition overlaps an earlier UID or seed namespace: %s/%s", inst.Namespace, inst.UID)
+			}
+			seen[inst.UID] = true
 		}
 	}
 }
@@ -169,11 +178,11 @@ func TestContentHash(t *testing.T) {
 	cfg := testRunConfig()
 	cfg.Count = 20 // keep the materialization cheap
 
-	seed, err := newGenerator(cfg, false)
+	seed, err := newGenerator(cfg, seedPartition)
 	if err != nil {
 		t.Fatalf("seed generator: %v", err)
 	}
-	live, err := newGenerator(cfg, true)
+	live, err := newGenerator(cfg, storePartition)
 	if err != nil {
 		t.Fatalf("live generator: %v", err)
 	}
@@ -196,7 +205,7 @@ func TestContentHash(t *testing.T) {
 		t.Fatal("seed and live content hashes must differ (disjoint UID partitions)")
 	}
 
-	seedAgain, err := newGenerator(cfg, false)
+	seedAgain, err := newGenerator(cfg, seedPartition)
 	if err != nil {
 		t.Fatalf("seed generator (again): %v", err)
 	}

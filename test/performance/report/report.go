@@ -64,6 +64,9 @@ type Config struct {
 	WriteRatio  int    `json:"write_ratio"`
 	Dataset     string `json:"dataset"`
 	Seed        int64  `json:"seed"`
+	WriteSpace  string `json:"write_uid_space,omitempty"`
+	QueryHash   string `json:"query_schedule_hash,omitempty"`
+	PageSize    int32  `json:"page_size,omitempty"`
 }
 
 // Metrics is the aggregate performance result.
