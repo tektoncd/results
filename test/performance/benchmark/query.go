@@ -22,6 +22,7 @@ import (
 
 	pb "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
 	"github.com/tektoncd/results/test/performance/metrics"
+	"github.com/tektoncd/results/test/performance/queryspec"
 )
 
 // queryKind distinguishes the two list surfaces.
@@ -50,9 +51,9 @@ func defaultQueries() []query {
 	return []query{
 		{Name: "results-all", Kind: kindResults, Op: "list_results_all", Parent: "%s", Filter: ""},
 		{Name: "results-success", Kind: kindResults, Op: "list_results_status", Parent: "%s", Filter: "summary.status == SUCCESS"},
-		{Name: "results-recent", Kind: kindResults, Op: "list_results_recent", Parent: "%s", Filter: `summary.end_time > timestamp("2026-01-20T00:00:00Z")`},
+		{Name: "results-recent", Kind: kindResults, Op: "list_results_recent", Parent: "%s", Filter: queryspec.RecentResultsFilter},
 		{Name: "records-pipelinerun", Kind: kindRecords, Op: "list_records_type", Parent: "%s/results/-", Filter: "data_type == PIPELINE_RUN"},
-		{Name: "records-by-label", Kind: kindRecords, Op: "list_records_label", Parent: "%s/results/-", Filter: `data.metadata.labels["appstudio.openshift.io/component"] == "frontend"`},
+		{Name: "records-by-label", Kind: kindRecords, Op: "list_records_label", Parent: "%s/results/-", Filter: queryspec.PipelineRunsByLabelFilter},
 	}
 }
 
