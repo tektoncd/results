@@ -87,6 +87,22 @@ func TestPrintProto_Tab(t *testing.T) {
 			},
 		},
 		{
+			m: &pb.ListResultsResponse{
+				Results: []*pb.Result{{
+					Name:       "a",
+					CreateTime: timestamppb.New(ts),
+					UpdateTime: timestamppb.New(ts),
+				}},
+				NextPageToken: "tok",
+			},
+			want: [][]string{
+				{"Name", "Start", "Update"},
+				{"a", ts.String(), ts.String()},
+				{},
+				{"NextPageToken: tok"},
+			},
+		},
+		{
 			m: &pb.ListRecordsResponse{
 				Records: []*pb.Record{{
 					Name:       "a",
