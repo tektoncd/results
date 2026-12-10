@@ -91,10 +91,10 @@ The API server supports flexible TLS configuration through environment variables
 
 **Curve Preferences:**
 - `X25519` - Modern curve (recommended)
-- `P256` - NIST P-256
-- `P384` - NIST P-384
-- `P521` - NIST P-521
-- `X25519Kyber768Draft00` - Post-Quantum Cryptography hybrid curve
+- `P256` / `P-256` - NIST P-256
+- `P384` / `P-384` - NIST P-384
+- `P521` / `P-521` - NIST P-521
+- `X25519MLKEM768` - Post-Quantum hybrid curve (`X25519Kyber768Draft00` is accepted as a legacy config name for compatibility)
 
 ### Example Configuration
 
