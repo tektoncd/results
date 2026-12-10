@@ -1,13 +1,13 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	v1alpha2 "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
@@ -101,7 +101,7 @@ func WithTimeout(duration time.Duration) RestOption {
 // GetResult makes request to get result
 func (c *restClient) GetResult(ctx context.Context, in *v1alpha2.GetResultRequest) (*v1alpha2.Result, error) {
 	out := &v1alpha2.Result{}
-	return out, c.send(ctx, http.MethodGet, fmt.Sprintf(getResultsPath, in.Name), in, out)
+	return out, c.send(ctx, http.MethodGet, fmt.Sprintf(getResultsPath, in.Name), nil, out)
 }
 
 // ListResults makes request and get result list
@@ -113,13 +113,13 @@ func (c *restClient) ListResults(ctx context.Context, in *v1alpha2.ListResultsRe
 // DeleteResult makes request to delete result
 func (c *restClient) DeleteResult(ctx context.Context, in *v1alpha2.DeleteResultRequest) (*emptypb.Empty, error) {
 	out := &emptypb.Empty{}
-	return &emptypb.Empty{}, c.send(ctx, http.MethodDelete, fmt.Sprintf(deleteResultsPath, in.Name), in, out)
+	return &emptypb.Empty{}, c.send(ctx, http.MethodDelete, fmt.Sprintf(deleteResultsPath, in.Name), nil, out)
 }
 
 // GetRecord makes request to get record
 func (c *restClient) GetRecord(ctx context.Context, in *v1alpha2.GetRecordRequest) (*v1alpha2.Record, error) {
 	out := &v1alpha2.Record{}
-	return out, c.send(ctx, http.MethodGet, fmt.Sprintf(getRecordPath, in.Name), in, out)
+	return out, c.send(ctx, http.MethodGet, fmt.Sprintf(getRecordPath, in.Name), nil, out)
 }
 
 // ListRecords makes request to get record list
@@ -131,18 +131,36 @@ func (c *restClient) ListRecords(ctx context.Context, in *v1alpha2.ListRecordsRe
 // DeleteRecord makes request to delete record
 func (c *restClient) DeleteRecord(ctx context.Context, in *v1alpha2.DeleteRecordRequest) (*emptypb.Empty, error) {
 	out := &emptypb.Empty{}
-	return &emptypb.Empty{}, c.send(ctx, http.MethodDelete, fmt.Sprintf(deleteRecordPath, in.Name), in, out)
+	return &emptypb.Empty{}, c.send(ctx, http.MethodDelete, fmt.Sprintf(deleteRecordPath, in.Name), nil, out)
 }
 
-func (c *restClient) send(ctx context.Context, method, path string, in, out proto.Message) error {
-	u := c.url.JoinPath(path)
+type listRequest interface {
+	GetFilter() string
+	GetOrderBy() string
+	GetPageSize() int32
+	GetPageToken() string
+}
 
-	b, err := protojson.Marshal(in)
-	if err != nil {
-		return err
+func (c *restClient) send(ctx context.Context, method, path string, list listRequest, out proto.Message) error {
+	u := c.url.JoinPath(path)
+	if list != nil {
+		query := u.Query()
+		if filter := list.GetFilter(); filter != "" {
+			query.Set("filter", filter)
+		}
+		if order := list.GetOrderBy(); order != "" {
+			query.Set("order_by", order)
+		}
+		if size := list.GetPageSize(); size != 0 {
+			query.Set("page_size", strconv.FormatInt(int64(size), 10))
+		}
+		if token := list.GetPageToken(); token != "" {
+			query.Set("page_token", token)
+		}
+		u.RawQuery = query.Encode()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
 		return err
 	}
@@ -159,7 +177,7 @@ func (c *restClient) send(ctx context.Context, method, path string, in, out prot
 	defer func() {
 		_ = res.Body.Close()
 	}()
-	b, err = io.ReadAll(res.Body)
+	b, err := io.ReadAll(res.Body)
 	if err != nil {
 		return err
 	}
