@@ -174,37 +174,24 @@ func parseCipherSuites(ciphers string) ([]uint16, error) {
 	return result, nil
 }
 
-// curveNameToID maps curve names to their tls.CurveID values.
-//
-// References:
-//   - IANA TLS Supported Groups Registry:
-//     https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-8
-//   - Go crypto/tls CurveID constants:
-//     https://pkg.go.dev/crypto/tls#CurveID
-//   - RFC 8446 Section 4.2.7 (TLS 1.3 Supported Groups):
-//     https://datatracker.ietf.org/doc/html/rfc8446#section-4.2.7
-//   - Post-Quantum Key Agreement (X25519Kyber768Draft00):
-//     https://datatracker.ietf.org/doc/draft-ietf-tls-hybrid-design/
-//     IANA ID: 25497 (0x6399)
+// curveNameToID maps curve names to tls.CurveID values.
+// Matches knative.dev/pkg/network/tls (operator-injected names) plus legacy aliases.
 var curveNameToID = map[string]tls.CurveID{
-	// NIST curves (IANA IDs from RFC 8446)
-	"P256":      tls.CurveP256, // IANA ID: 23 (secp256r1)
-	"P384":      tls.CurveP384, // IANA ID: 24 (secp384r1)
-	"P521":      tls.CurveP521, // IANA ID: 25 (secp521r1)
-	"CurveP256": tls.CurveP256, // Alias
-	"CurveP384": tls.CurveP384, // Alias
-	"CurveP521": tls.CurveP521, // Alias
-
-	// Modern curves
-	"X25519": tls.X25519, // IANA ID: 29
-
-	// Post-Quantum Cryptography (PQC) hybrid curve
-	// X25519Kyber768Draft00 combines X25519 with Kyber768 for quantum-resistant key exchange
-	// Reference: https://datatracker.ietf.org/doc/draft-ietf-tls-hybrid-design/
-	// IANA ID: 25497 (0x6399) - registered as part of the hybrid PQ key exchange draft
-	// Note: This may not be available as a Go constant in all versions.
-	// When Go adds native support, update this to use tls.X25519Kyber768Draft00
-	"X25519Kyber768Draft00": tls.CurveID(25497),
+	"P256":           tls.CurveP256,
+	"P384":           tls.CurveP384,
+	"P521":           tls.CurveP521,
+	"CurveP256":      tls.CurveP256,
+	"CurveP384":      tls.CurveP384,
+	"CurveP521":      tls.CurveP521,
+	"P-256":          tls.CurveP256,
+	"P-384":          tls.CurveP384,
+	"P-521":          tls.CurveP521,
+	"X25519":         tls.X25519,
+	"X25519MLKEM768": tls.X25519MLKEM768,
+	// Legacy config-name compatibility: Go 1.24 removed X25519Kyber768Draft00
+	// (different TLS group) and added X25519MLKEM768; map the old env name to the
+	// supported group so existing TLS_CURVE_PREFERENCES values keep working.
+	"X25519Kyber768Draft00": tls.X25519MLKEM768,
 }
 
 // parseCurvePreferences parses a comma-separated list of curve names
@@ -282,21 +269,24 @@ func GetCipherSuiteName(id uint16) string {
 	return fmt.Sprintf("Unknown (0x%04x)", id)
 }
 
-// GetCurveName returns the name of a curve given its ID
+// GetCurveName returns the name of a curve given its ID.
+// Prefers short names (P256) over Curve* and hyphenated (P-256) aliases.
 func GetCurveName(id tls.CurveID) string {
+	var fallback string
 	for name, curveID := range curveNameToID {
-		if curveID == id {
-			// Prefer short names over aliases
-			if !strings.HasPrefix(name, "Curve") {
-				return name
+		if curveID != id {
+			continue
+		}
+		if strings.HasPrefix(name, "Curve") || strings.Contains(name, "-") || strings.Contains(name, "Draft") {
+			if fallback == "" {
+				fallback = name
 			}
+			continue
 		}
+		return name
 	}
-	// Fallback: check if it's a known curve with alias
-	for name, curveID := range curveNameToID {
-		if curveID == id {
-			return name
-		}
+	if fallback != "" {
+		return fallback
 	}
 	return fmt.Sprintf("Unknown (0x%04x)", uint16(id))
 }
