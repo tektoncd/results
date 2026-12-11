@@ -23,6 +23,7 @@ import (
 
 	pipelinev1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
 	fakeversioned "github.com/tektoncd/pipeline/pkg/client/clientset/versioned/fake"
+	"github.com/tektoncd/results/pkg/watcher/logs"
 	"github.com/tektoncd/results/pkg/watcher/reconciler"
 	resultsannotation "github.com/tektoncd/results/pkg/watcher/reconciler/annotation"
 	"go.uber.org/zap/zaptest"
@@ -121,6 +122,98 @@ func TestReconcile(t *testing.T) {
 			got := r.ReconcileKind(ctx, tc.tr)
 			if got != tc.want {
 				t.Errorf("ReconcileKind() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPendingLogsDiscovery(t *testing.T) {
+	logsDiscoveryInterval := time.Second
+	storeDeadline := time.Hour
+	completed := func(completionTime time.Time, annotations map[string]string) *pipelinev1.TaskRun {
+		return &pipelinev1.TaskRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-tr",
+				Namespace:   "test-ns",
+				Annotations: annotations,
+			},
+			Status: pipelinev1.TaskRunStatus{
+				Status: duckv1.Status{Conditions: duckv1.Conditions{{
+					Type:   apis.ConditionSucceeded,
+					Status: corev1.ConditionTrue,
+				}}},
+				TaskRunStatusFields: pipelinev1.TaskRunStatusFields{
+					CompletionTime: &metav1.Time{Time: completionTime},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name          string
+		tr            *pipelinev1.TaskRun
+		wantReconcile bool
+		wantFinalize  bool
+	}{
+		{
+			name:          "completed unstored run waits for discovery",
+			tr:            completed(time.Now(), nil),
+			wantReconcile: true,
+			wantFinalize:  true,
+		},
+		{
+			name: "incomplete run is skipped",
+			tr: &pipelinev1.TaskRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-tr", Namespace: "test-ns"},
+				Status: pipelinev1.TaskRunStatus{Status: duckv1.Status{Conditions: duckv1.Conditions{{
+					Type:   apis.ConditionSucceeded,
+					Status: corev1.ConditionUnknown,
+				}}}},
+			},
+		},
+		{
+			name: "already stored run is skipped",
+			tr: completed(time.Now(), map[string]string{
+				resultsannotation.Stored: "true",
+			}),
+		},
+		{
+			name:          "expired run is released by finalizer",
+			tr:            completed(time.Now().Add(-2*storeDeadline), nil),
+			wantReconcile: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, provider := logs.WithClientProvider(context.Background())
+			ctx = logging.WithLogger(ctx, zaptest.NewLogger(t).Sugar())
+			r := &Reconciler{
+				logsClientProvider: provider,
+				cfg: &reconciler.Config{
+					DisableStoringIncompleteRuns: true,
+					RequeueInterval:              time.Hour,
+					FinalizerRequeueInterval:     logsDiscoveryInterval,
+					StoreDeadline:                &storeDeadline,
+				},
+			}
+
+			gotReconcile := r.ReconcileKind(ctx, tc.tr)
+			if ok, duration := controller.IsRequeueKey(gotReconcile); tc.wantReconcile {
+				if !ok || duration != logsDiscoveryInterval {
+					t.Errorf("ReconcileKind() requeue = (%v, %v), want (true, %v)", ok, duration, logsDiscoveryInterval)
+				}
+			} else if gotReconcile != nil {
+				t.Errorf("ReconcileKind() = %v, want nil", gotReconcile)
+			}
+
+			gotFinalize := r.FinalizeKind(ctx, tc.tr)
+			if ok, duration := controller.IsRequeueKey(gotFinalize); tc.wantFinalize {
+				if !ok || duration != logsDiscoveryInterval {
+					t.Errorf("FinalizeKind() requeue = (%v, %v), want (true, %v)", ok, duration, logsDiscoveryInterval)
+				}
+			} else if gotFinalize != nil {
+				t.Errorf("FinalizeKind() = %v, want nil", gotFinalize)
 			}
 		})
 	}

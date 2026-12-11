@@ -31,6 +31,7 @@ import (
 	pipelinerunreconciler "github.com/tektoncd/pipeline/pkg/client/injection/reconciler/pipeline/v1/pipelinerun"
 	pipelinev1listers "github.com/tektoncd/pipeline/pkg/client/listers/pipeline/v1"
 	pipelinev1beta1listers "github.com/tektoncd/pipeline/pkg/client/listers/pipeline/v1beta1"
+	"github.com/tektoncd/results/pkg/watcher/logs"
 	"github.com/tektoncd/results/pkg/watcher/reconciler"
 	resultsannotation "github.com/tektoncd/results/pkg/watcher/reconciler/annotation"
 	"github.com/tektoncd/results/pkg/watcher/reconciler/client"
@@ -54,7 +55,7 @@ type Reconciler struct {
 	kubeClientSet kubernetes.Interface
 
 	resultsClient      pb.ResultsClient
-	logsClient         pb.LogsClient
+	logsClientProvider *logs.ClientProvider
 	customRunLister    pipelinev1beta1listers.CustomRunLister
 	pipelineRunLister  pipelinev1listers.PipelineRunLister
 	taskRunLister      pipelinev1listers.TaskRunLister
@@ -81,7 +82,6 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, pr *pipelinev1.PipelineR
 		logger.Debugf("skipping PipelineRun %s/%s: managedBy %q not in allowed set", pr.Namespace, pr.Name, ptr.Deref(pr.Spec.ManagedBy, ""))
 		return nil
 	}
-
 	if r.cfg.DisableStoringIncompleteRuns {
 		// Skip if pipelinerun is not done
 		if !pr.IsDone() {
@@ -95,12 +95,18 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, pr *pipelinev1.PipelineR
 			return nil
 		}
 	}
+	if r.logsClientProvider.Pending() {
+		logger.Debugf("waiting for Logs API discovery before storing PipelineRun %s/%s", pr.Namespace, pr.Name)
+		// Use the short finalizer interval so Runs resume promptly after discovery;
+		// the general reconciliation interval defaults to ten minutes.
+		return controller.NewRequeueAfter(r.cfg.FinalizerRequeueInterval)
+	}
 
 	pipelineRunClient := &client.PipelineRunClient{
 		PipelineRunInterface: r.pipelineClient.TektonV1().PipelineRuns(pr.Namespace),
 	}
 
-	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClient, pipelineRunClient, r.cfg)
+	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClientProvider.Get(), pipelineRunClient, r.cfg)
 	// Tell the reconciler to wait until all underlying TaskRuns and CustomRuns
 	// are ready for deletion before deleting the PipelineRun. This guarantees
 	// that the TaskRuns will not be deleted before their final state being
@@ -220,6 +226,12 @@ func (r *Reconciler) FinalizeKind(ctx context.Context, pr *pipelinev1.PipelineRu
 		}
 		return nil
 	}
+	if r.logsClientProvider.Pending() {
+		logging.FromContext(ctx).Debugf("waiting for Logs API discovery before finalizing PipelineRun %s/%s", pr.Namespace, pr.Name)
+		// Preserve the existing finalizer cleanup rules while discovery is pending,
+		// including the store deadline and incomplete/already-stored Runs.
+		return r.finalize(ctx, pr, nil)
+	}
 
 	// Reconcile the pipelinerun to ensure that it is stored in the database
 	rerr := r.ReconcileKind(ctx, pr)
@@ -255,7 +267,7 @@ func (r *Reconciler) finalize(ctx context.Context, pr *pipelinev1.PipelineRun, r
 
 	// If logsClient isn't nil, it means we have logging storage enabled
 	// and we can't use finalizers to coordinate deletion.
-	if r.logsClient != nil {
+	if r.logsClientProvider.Get() != nil {
 		return nil
 	}
 
