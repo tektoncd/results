@@ -19,10 +19,23 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	watcherlogs "github.com/tektoncd/results/pkg/watcher/logs"
+	v1alpha2pb "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
+	"google.golang.org/grpc"
+	grpcbackoff "google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/balancer/roundrobin"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"knative.dev/pkg/controller"
 )
 
@@ -89,4 +102,239 @@ func TestWithResyncPeriod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWithLogsClientRetriesTransientFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		code codes.Code
+	}{
+		{name: "unavailable", code: codes.Unavailable},
+		{name: "deadline exceeded", code: codes.DeadlineExceeded},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			type contextKey struct{}
+			wantValue := "logs client installed"
+			attempts := 0
+			inject := func(ctx context.Context, _ *grpc.ClientConn) (context.Context, error) {
+				attempts++
+				if attempts < 3 {
+					return ctx, status.Error(tc.code, "temporary discovery failure")
+				}
+				return context.WithValue(ctx, contextKey{}, wantValue), nil
+			}
+
+			gotCtx, err := withLogsClient(context.Background(), nil, inject, wait.Backoff{})
+			if err != nil {
+				t.Fatalf("withLogsClient() unexpected error: %v", err)
+			}
+			if attempts != 3 {
+				t.Errorf("withLogsClient() attempts = %d, want 3", attempts)
+			}
+			if got := gotCtx.Value(contextKey{}); got != wantValue {
+				t.Errorf("withLogsClient() context value = %v, want %q", got, wantValue)
+			}
+		})
+	}
+}
+
+func TestWithLogsClientDoesNotRetryNonTransientFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		code codes.Code
+	}{
+		{name: "permission denied", code: codes.PermissionDenied},
+		{name: "unauthenticated", code: codes.Unauthenticated},
+		{name: "unimplemented", code: codes.Unimplemented},
+		{name: "invalid argument", code: codes.InvalidArgument},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			inject := func(ctx context.Context, _ *grpc.ClientConn) (context.Context, error) {
+				attempts++
+				return ctx, status.Error(tc.code, "non-transient discovery failure")
+			}
+
+			_, err := withLogsClient(context.Background(), nil, inject, wait.Backoff{})
+			if got := status.Code(err); got != tc.code {
+				t.Fatalf("withLogsClient() status code = %v, want %v (error: %v)", got, tc.code, err)
+			}
+			if attempts != 1 {
+				t.Errorf("withLogsClient() attempts = %d, want 1", attempts)
+			}
+		})
+	}
+}
+
+func TestWithLogsClientDoesNotRetryMissingService(t *testing.T) {
+	attempts := 0
+	inject := func(ctx context.Context, _ *grpc.ClientConn) (context.Context, error) {
+		attempts++
+		return ctx, watcherlogs.ErrLogsServiceNotEnabled
+	}
+
+	_, err := withLogsClient(context.Background(), nil, inject, wait.Backoff{})
+	if !errors.Is(err, watcherlogs.ErrLogsServiceNotEnabled) {
+		t.Fatalf("withLogsClient() error = %v, want %v", err, watcherlogs.ErrLogsServiceNotEnabled)
+	}
+	if attempts != 1 {
+		t.Errorf("withLogsClient() attempts = %d, want 1", attempts)
+	}
+}
+
+func TestWithLogsClientStopsWhenContextCanceled(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := &errObservedContext{
+		Context:  baseCtx,
+		observed: make(chan struct{}),
+	}
+	attempts := 0
+	inject := func(ctx context.Context, _ *grpc.ClientConn) (context.Context, error) {
+		attempts++
+		return ctx, status.Error(codes.Unavailable, "API unavailable")
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := withLogsClient(ctx, nil, inject, wait.Backoff{Duration: time.Hour})
+		result <- err
+	}()
+
+	select {
+	case <-ctx.observed:
+	case <-time.After(time.Second):
+		t.Fatal("withLogsClient() did not enter backoff")
+	}
+	cancel()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("withLogsClient() error = %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("withLogsClient() did not stop promptly after cancellation")
+	}
+
+	if attempts != 1 {
+		t.Errorf("withLogsClient() attempts = %d, want 1", attempts)
+	}
+}
+
+func TestWithLogsClientRecoversWhenServerBecomesAvailable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("Listener.Close() error: %v", err)
+		}
+	})
+
+	server := grpc.NewServer()
+	v1alpha2pb.RegisterLogsServer(server, &testLogsServer{})
+	reflection.Register(server)
+	t.Cleanup(server.Stop)
+
+	initialConnectionRejected := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			initialConnectionRejected <- err
+			return
+		}
+		initialConnectionRejected <- conn.Close()
+	}()
+
+	conn, err := grpc.NewClient(listener.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: grpcbackoff.Config{
+				BaseDelay:  time.Millisecond,
+				Multiplier: 1,
+				MaxDelay:   time.Millisecond,
+			},
+			MinConnectTimeout: time.Millisecond,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("ClientConn.Close() error: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		ctx context.Context
+		err error
+	}
+	var attempts atomic.Int32
+	inject := func(ctx context.Context, conn *grpc.ClientConn) (context.Context, error) {
+		attempts.Add(1)
+		return watcherlogs.WithContext(ctx, conn)
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		logsCtx, err := withLogsClient(ctx, conn, inject, wait.Backoff{Duration: time.Millisecond})
+		resultCh <- result{ctx: logsCtx, err: err}
+	}()
+
+	select {
+	case err := <-initialConnectionRejected:
+		if err != nil {
+			t.Fatalf("failed to simulate initial server outage: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("watcher did not connect during initial server outage: %v", ctx.Err())
+	}
+	go func() {
+		if err := server.Serve(listener); err != nil {
+			return
+		}
+	}()
+
+	select {
+	case got := <-resultCh:
+		if got.err != nil {
+			t.Fatalf("withLogsClient() unexpected error after server recovery: %v", got.err)
+		}
+		if watcherlogs.Get(got.ctx) == nil {
+			t.Fatal("withLogsClient() did not install the Logs client after server recovery")
+		}
+		if got := attempts.Load(); got < 2 {
+			t.Fatalf("withLogsClient() attempts = %d, want at least 2", got)
+		}
+	case <-ctx.Done():
+		t.Fatalf("withLogsClient() did not recover: %v", ctx.Err())
+	}
+}
+
+type errObservedContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *errObservedContext) Err() error {
+	err := c.Context.Err()
+	if err == nil {
+		c.once.Do(func() {
+			close(c.observed)
+		})
+	}
+	return err
+}
+
+type testLogsServer struct {
+	v1alpha2pb.UnimplementedLogsServer
 }
