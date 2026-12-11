@@ -60,7 +60,7 @@ func NewControllerWithConfig(ctx context.Context, resultsClient pb.ResultsClient
 	c := &Reconciler{
 		kubeClientSet:      kubeclient.Get(ctx),
 		resultsClient:      resultsClient,
-		logsClient:         logs.Get(ctx),
+		logsClientProvider: logs.ClientProviderFromContext(ctx),
 		pipelineRunLister:  pipelineRunLister,
 		customRunLister:    customruninformer.Get(ctx).Lister(),
 		taskRunLister:      taskruninformer.Get(ctx).Lister(),
