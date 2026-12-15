@@ -47,6 +47,26 @@ go test ./...
 By default `go test` will not run [the end to end tests](#end-to-end-tests),
 which need `-tags=e2e` to be enabled.
 
+### Image performance
+
+This check currently covers only the entrypoint binary, in default and
+`disable_spire` builds. The approach can be extended to other Tekton images.
+Run on Linux:
+
+```shell
+bash hack/image_performance.sh origin/main /tmp/image-performance
+```
+
+The report includes binary size, entrypoint memory use (RSS), and time to start
+and exit with `-help`. After warm-up, each binary runs 30 times for memory checks
+and 30 times for startup checks. The base and PR binaries take turns running
+first. All measurements are saved as JSON.
+
+Default limits are 24 MiB for size/RSS
+and 10% binary growth over the base. Pass test flags after the output directory
+to adjust these limits. Startup is report-only unless `-max-startup-growth` is
+set; its gate has a 3 ms noise floor. This does not measure image pulls or signing.
+
 ### Unit testing Controllers
 
 Kubernetes [client-go](https://godoc.org/k8s.io/client-go) provides a number of
@@ -149,6 +169,12 @@ Environment variables used by end to end tests:
   is used to create/delete a bucket which will be used for output to input
   linking by the `PipelineRun` controller.
 
+Please note that in order to run the e2e tests in local machine, apply below optional RBAC config that grants controller access to Pod logs:
+
+```shell
+kubectl apply -f optional_config/enable-log-access-to-controller/
+```
+
 To create a service account usable in the e2e tests:
 
 ```bash
@@ -174,8 +200,41 @@ export SYSTEM_NAMESPACE=tekton-pipelines
 
 ### Running
 
+Before running e2e tests, make sure you have:
+
+1. A running Kubernetes cluster (e.g. `kind`) with Tekton installed:
+
+```shell
+  ko apply -R -f config/
+```
+
+2. Apply the optional RBAC required by the controller to access pod logs:
+
+```shell
+  kubectl apply -f optional_config/enable-log-access-to-controller/
+```
+
+3. The required environment variables should be set:
+
+```shell
+  export KO_DOCKER_REPO=kind.local          # or your custom registry
+  export SYSTEM_NAMESPACE=tekton-pipelines
+```
+
 End to end tests live in this directory. To run these tests, you must provide
-`go` with `-tags=e2e`. By default the tests run against your current kubeconfig
+`go` with `-tags=e2e`. To run the full e2e test suite against your current cluster locally, deactivate the tests that require root access:
+
+```shell
+go test -v -count=1 -tags=e2e -timeout=20m ./test -skipRootUserTests=true
+```
+
+To run a specific e2e test:
+
+```shell
+go test -v -count=1 -tags=e2e -timeout=20m ./test -run ^TestPipelineRun
+```
+
+By default the tests run against your current kubeconfig
 context, but you can change that and other settings with [the flags](#flags):
 
 ```shell

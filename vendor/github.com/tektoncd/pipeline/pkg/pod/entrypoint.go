@@ -29,6 +29,7 @@ import (
 	"github.com/tektoncd/pipeline/pkg/apis/config"
 	"github.com/tektoncd/pipeline/pkg/apis/pipeline"
 	v1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
+	entrypointpaths "github.com/tektoncd/pipeline/pkg/entrypoint/pipeline"
 	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,7 +49,7 @@ const (
 	// This includes files for handling container ordering, exit status codes, and more.
 	// See [https://github.com/tektoncd/pipeline/blob/main/docs/developers/taskruns.md#tekton]
 	// for more details.
-	RunDir = "/tekton/run"
+	RunDir = entrypointpaths.RunDir
 
 	downwardVolumeName     = "tekton-internal-downward"
 	downwardMountPoint     = "/tekton/downward"
@@ -154,9 +155,9 @@ func orderContainers(ctx context.Context, commonExtraEntrypointArgs []string, st
 		if taskSpec != nil {
 			if taskSpec.Steps != nil && len(taskSpec.Steps) >= i+1 {
 				if taskSpec.Steps[i].OnError != "" {
-					if taskSpec.Steps[i].OnError != v1.Continue && taskSpec.Steps[i].OnError != v1.StopAndFail {
-						return nil, fmt.Errorf("task step onError must be either \"%s\" or \"%s\" but it is set to an invalid value \"%s\"",
-							v1.Continue, v1.StopAndFail, taskSpec.Steps[i].OnError)
+					if taskSpec.Steps[i].OnError != v1.Continue && taskSpec.Steps[i].OnError != v1.StopAndFail && taskSpec.Steps[i].OnError != v1.ContinueAndFail {
+						return nil, fmt.Errorf("task step onError must be \"%s\", \"%s\" or \"%s\" but it is set to an invalid value \"%s\"",
+							v1.Continue, v1.StopAndFail, v1.ContinueAndFail, taskSpec.Steps[i].OnError)
 					}
 					argsForEntrypoint = append(argsForEntrypoint, "-on_error", string(taskSpec.Steps[i].OnError))
 				}
