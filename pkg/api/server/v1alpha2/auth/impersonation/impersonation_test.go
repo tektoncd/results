@@ -29,9 +29,15 @@ func TestHeaderMatcher(t *testing.T) {
 			allow: true,
 		},
 		{
-			name:  "grpc metadata header",
+			name:  "grpc metadata header rejected",
 			key:   "Grpc-Metadata-Test",
-			want:  "Test",
+			want:  "",
+			allow: false,
+		},
+		{
+			name:  "permanent HTTP header",
+			key:   "Accept",
+			want:  "grpcgateway-Accept",
 			allow: true,
 		},
 		{
@@ -44,7 +50,7 @@ func TestHeaderMatcher(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, allow := HeaderMatcher(tc.key)
 			if got != tc.want || allow != tc.allow {
-				t.Errorf("want: %s, got: %s", tc.want, got)
+				t.Errorf("want: (%q, %t), got: (%q, %t)", tc.want, tc.allow, got, allow)
 			}
 		})
 	}
