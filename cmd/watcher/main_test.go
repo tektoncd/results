@@ -24,7 +24,25 @@ import (
 
 	"google.golang.org/grpc/balancer/roundrobin"
 	"knative.dev/pkg/controller"
+	"knative.dev/pkg/observability/resource"
 )
+
+func TestObservabilityResource(t *testing.T) {
+	t.Setenv("SYSTEM_NAMESPACE", "tekton-pipelines")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	got := resource.Default("tekton-results-watcher")
+	if got.SchemaURL() == "" {
+		t.Fatal("observability resource has no schema URL")
+	}
+	for _, attr := range got.Attributes() {
+		if string(attr.Key) == "service.name" && attr.Value.AsString() == "tekton-results-watcher" {
+			return
+		}
+	}
+	t.Error("observability resource is missing the watcher service name")
+}
 
 func TestResyncPeriodDefault(t *testing.T) {
 	if *resyncPeriod != controller.DefaultResyncPeriod {
