@@ -68,6 +68,12 @@ func (allowAll) Eval(any) (ref.Val, *cel.EvalDetails, error) {
 	return types.Bool(true), nil, nil
 }
 
+func (allowAll) ConcurrentEval(context.Context, any) <-chan cel.EvalResult {
+	ch := make(chan cel.EvalResult, 1)
+	ch <- cel.EvalResult{Val: types.Bool(true)}
+	return ch
+}
+
 // Match determines whether the given CEL filter matches the result.
 func Match(prg cel.Program, data map[string]any) (bool, error) {
 	if prg == nil {
