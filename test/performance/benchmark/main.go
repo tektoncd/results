@@ -25,6 +25,7 @@ limitations under the License.
 //	bench query            run the predefined read mix against the seed range
 //	bench mixed            run writers (live) and readers (seed) in parallel
 //	bench dataset          emit the golden DatasetDefinition (no cluster needed)
+//	bench compare          require matching passing compliance evidence
 package main
 
 import (
@@ -62,13 +63,16 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(newLoadCmd(), newStoreCmd(), newQueryCmd(), newMixedCmd(), newDatasetCmd())
+	root.AddCommand(newLoadCmd(), newStoreCmd(), newQueryCmd(), newMixedCmd(), newDatasetCmd(), newCompareCmd())
 	return root
 }
 
 func newStoreCmd() *cobra.Command {
 	cfg := &RunConfig{}
-	var debug bool
+	var (
+		debug       bool
+		sendLogPath string
+	)
 	cmd := &cobra.Command{
 		Use:   "store",
 		Short: "Benchmark write/ingest by replaying the watcher lifecycle over gRPC",
@@ -90,12 +94,10 @@ func newStoreCmd() *cobra.Command {
 					m.Observe("generate", 0, err)
 					return
 				}
-				log.add(storeInstance(ctx, clients.GRPC, inst, updateCountFor(index), m))
+				log.add(storeInstance(ctx, clients.GRPC, inst, m))
 			})
-			if debug {
-				if err := printSendLog(log); err != nil {
-					return err
-				}
+			if err := emitSendLog(log, debug, sendLogPath); err != nil {
+				return err
 			}
 			hash, err := contentHash(g)
 			if err != nil {
@@ -106,6 +108,7 @@ func newStoreCmd() *cobra.Command {
 	}
 	bindCommon(cmd, cfg)
 	cmd.Flags().BoolVar(&debug, "debug", false, "print the per-instance send log (UIDs, record names, RPC status codes) to stderr")
+	cmd.Flags().StringVar(&sendLogPath, "send-log", "", "write the per-instance send log as JSON for compliance checks")
 	return cmd
 }
 
@@ -165,9 +168,10 @@ func newQueryCmd() *cobra.Command {
 func newMixedCmd() *cobra.Command {
 	cfg := &RunConfig{}
 	var (
-		readRatio  int
-		writeRatio int
-		pageSize   int32
+		readRatio   int
+		writeRatio  int
+		pageSize    int32
+		sendLogPath string
 	)
 	cmd := &cobra.Command{
 		Use:   "mixed",
@@ -190,13 +194,16 @@ func newMixedCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m := runMixed(ctx, clients.GRPC, live, seed, mixedParams{
+			m, log := runMixed(ctx, clients.GRPC, live, seed, mixedParams{
 				Concurrency: cfg.Concurrency,
 				Duration:    readDuration(cfg),
 				ReadRatio:   readRatio,
 				WriteRatio:  writeRatio,
 				PageSize:    pageSize,
 			})
+			if err := emitSendLog(log, false, sendLogPath); err != nil {
+				return err
+			}
 			// Seed hash identifies the preloaded dataset readers hit; writers use
 			// the disjoint live partition derived from the same RunConfig.
 			hash, err := contentHash(seed)
@@ -214,13 +221,17 @@ func newMixedCmd() *cobra.Command {
 	cmd.Flags().IntVar(&readRatio, "read-ratio", 3, "reader share of the worker budget")
 	cmd.Flags().IntVar(&writeRatio, "write-ratio", 1, "writer share of the worker budget")
 	cmd.Flags().Int32Var(&pageSize, "page-size", 1000, "list page size")
+	cmd.Flags().StringVar(&sendLogPath, "send-log", "", "write the writer send log as JSON for compliance checks")
 	return cmd
 }
 
 func newLoadCmd() *cobra.Command {
 	cfg := &RunConfig{}
-	var verify bool
-	var debug bool
+	var (
+		verify      bool
+		debug       bool
+		sendLogPath string
+	)
 	cmd := &cobra.Command{
 		Use:   "load",
 		Short: "Load the seed dataset through the API and optionally verify row counts",
@@ -236,10 +247,8 @@ func newLoadCmd() *cobra.Command {
 				return err
 			}
 			snap := m.Snapshot()
-			if debug {
-				if err := printSendLog(log); err != nil {
-					return err
-				}
+			if err := emitSendLog(log, debug, sendLogPath); err != nil {
+				return err
 			}
 			if err := emitReport(ctx, cfg, "load", "grpc", reportExtra{
 				datasetHash: def.ContentHash,
@@ -259,16 +268,18 @@ func newLoadCmd() *cobra.Command {
 	bindCommon(cmd, cfg)
 	cmd.Flags().BoolVar(&verify, "verify", false, "verify record counts against the golden definition after loading")
 	cmd.Flags().BoolVar(&debug, "debug", false, "print the per-instance send log (UIDs, record names, RPC status codes) to stderr")
+	cmd.Flags().StringVar(&sendLogPath, "send-log", "", "write the per-instance send log as JSON for compliance checks")
 	return cmd
 }
 
 func newDatasetCmd() *cobra.Command {
 	cfg := &RunConfig{}
+	var live bool
 	cmd := &cobra.Command{
 		Use:   "dataset",
 		Short: "Emit the golden DatasetDefinition (no cluster required)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			g, err := newGenerator(cfg, false)
+			g, err := newGenerator(cfg, live)
 			if err != nil {
 				return err
 			}
@@ -280,6 +291,7 @@ func newDatasetCmd() *cobra.Command {
 		},
 	}
 	bindCommon(cmd, cfg)
+	cmd.Flags().BoolVar(&live, "live", false, "emit the disjoint live-range definition used by store and mixed writers")
 	return cmd
 }
 
@@ -348,4 +360,27 @@ func readDuration(cfg *RunConfig) time.Duration {
 // part of the report contract on stdout.
 func printSendLog(log *sendLog) error {
 	return log.write(os.Stderr)
+}
+
+func emitSendLog(log *sendLog, debug bool, path string) error {
+	if debug {
+		if err := printSendLog(log); err != nil {
+			return err
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	f, err := os.Create(path) // #nosec G304 -- send-log path is an explicit CLI input
+	if err != nil {
+		return fmt.Errorf("creating send log %q: %w", path, err)
+	}
+	if err := log.write(f); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing send log %q: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing send log %q: %w", path, err)
+	}
+	return nil
 }

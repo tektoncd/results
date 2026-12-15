@@ -109,6 +109,7 @@ go run ./test/performance/benchmark mixed  \
 | `query`   | Read/list — a fixed CEL query mix (by status, recent window, by type, by label) against the **seed** range, paginated. `--transport grpc\|rest\|both`. |
 | `mixed`   | Writers (live range) and readers (seed range) in parallel; sized by `--read-ratio`/`--write-ratio`. |
 | `dataset` | Emits the golden `DatasetDefinition` JSON — no cluster required. |
+| `compare` | Accepts a benchmark report only when matching compliance evidence passed. |
 
 `load`, `store`, `query`, and `mixed` print the JSON benchmark report to stdout
 only — there is no `--output` flag. Redirect stdout yourself if you want to keep
@@ -120,6 +121,10 @@ tools such as `jq`.
 run — a debugging aid for ingest verification, not part of the report contract
 on stdout. It is printed before `--verify` runs, so it's available even if
 verification fails.
+
+`load`, `store`, and `mixed` also accept `--send-log <path>`. This writes the
+same stable JSON data to a separate file for the compliance suite. Unlike
+`--debug`, it is intended to be consumed by another tool.
 
 Every `load` report includes `metrics.seed_load` with `total_instances`,
 `failed_instances`, and `error_rate_percent`.
@@ -140,11 +145,10 @@ invocation. Running `store` or `mixed` again against a cluster that already has
 that live range loaded reuses the exact same Result/Record names, so
 `create_result`, `create_record`, and `create_child_record` all return
 `AlreadyExists`. `create_result` and `create_child_record` tolerate this (the
-report's `by_op` error counts still show it as a raw API status, even though it
-doesn't count as a failed instance), but `create_record` does not: on a rerun it
-fails outright, and every `update_record` call for that instance then fails with
-`FailedPrecondition` because there is no record left to update. A stale live
-range makes a rerun's metrics unreliable, not just noisy — clear it first.
+result is recorded as `OK` in both metrics and the send log), but
+`create_record` does not. When `create_record` fails, its update RPCs are
+skipped because no record or etag is available. A stale live range makes a
+rerun's metrics unreliable, not just noisy — clear it first.
 
 Against the bundled local-DB deployment, truncate the write tables (this clears
 rows, not the schema, and is safe to run between any two write-benchmark
@@ -231,7 +235,7 @@ for later runs:
   "schema_version": "1",
   "meta": {
     "git_commit": "…", "git_dirty": false,
-    "dataset_version": "seed-small-v1", "dataset_hash": "…",
+    "dataset_version": "seed-small-v5", "dataset_hash": "…",
     "tier": "tier1", "mode": "load",
     "started_at": "…", "duration_ms": 1234,
     "api_server_addr": "…",
@@ -363,6 +367,33 @@ compare two runs, diff `metrics.by_op[*].p99_ms` and `throughput_per_sec` for th
 same `mode` and `dataset_hash`. Guideline variance for a pass/fail gate is ±10% on
 p99.
 
+`seed-small-v5` starts a new baseline series. In addition to the corrected
+deadline and tolerated-`AlreadyExists` accounting, the `records-by-label` query
+now explicitly selects `PIPELINE_RUN` records. Do not compare v5 query results
+with earlier dataset versions.
+
+Before accepting a benchmark report, run compliance with that exact report:
+
+```bash
+go run ./test/compliance/suite run \
+  --benchmark-report /tmp/load-report.json \
+  --golden test/compliance/golden/seed-small-v5.json \
+  --send-log /tmp/seed-send-log.json \
+  > /tmp/compliance-report.json
+```
+
+Then require the passing evidence. The comparator verifies the exact report
+SHA-256, schema, required checks, commit, dataset version/hash, and tier. It
+rejects dirty Git working trees and unexpected failed operations. Fault-
+injection errors are accepted only when the compliance report records the
+matching expected error budget.
+
+```bash
+go run ./test/performance/benchmark compare \
+  --benchmark /tmp/load-report.json \
+  --compliance /tmp/compliance-report.json
+```
+
 ## Tests
 
 ```bash
@@ -374,11 +405,20 @@ percentile math, report round-trip, and benchmark workload wiring.
 
 ## Smoke tests
 
-The CI smoke run stands up local-db kind, loads `seed-small`, then runs `store|query|mixed` capped
-at 1k records and asserts each emits valid JSON.
+The CI smoke run stands up local-db kind and gates `load`, `store`, `query`,
+and `mixed` with separate compliance evidence. Load, query, and store share one
+seeded database; the database is reset and seeded once more for mixed. Store
+and mixed include their actual writer send logs and live-range golden
+definitions.
 
 ```bash
 ./test/performance/environments/kind/03-smoke.sh
 ```
 
-Currently it can be executed manually, but later will be integrated to CI workflows (TBD).
+Set `SMOKE_OUTPUT_DIR` to keep the generated benchmark reports, compliance
+reports, golden definitions, and send logs. The scheduled workflow sets it and
+uploads that directory as a GitHub Actions artifact even when the smoke run
+fails.
+
+It also runs nightly and on demand through the `Tier-1 performance compliance`
+GitHub Actions workflow.

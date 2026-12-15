@@ -66,14 +66,6 @@ func TestStagedPipelineRuns(t *testing.T) {
 	}
 }
 
-func TestUpdateCountForRange(t *testing.T) {
-	for i := 0; i < 1000; i++ {
-		if n := updateCountFor(i); n < 1 || n > 3 {
-			t.Fatalf("updateCountFor(%d) = %d, out of [1,3]", i, n)
-		}
-	}
-}
-
 func TestSummaryStatus(t *testing.T) {
 	tests := []struct {
 		outcome generator.Outcome

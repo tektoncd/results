@@ -17,6 +17,7 @@ limitations under the License.
 package generator
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -26,6 +27,18 @@ import (
 	recordutil "github.com/tektoncd/results/pkg/api/server/v1alpha2/record"
 	resultutil "github.com/tektoncd/results/pkg/api/server/v1alpha2/result"
 )
+
+func TestHashJSONRejectsTrailingData(t *testing.T) {
+	if _, err := HashJSON([]byte(`{"metadata":{"name":"run"}} {"extra":true}`)); err == nil {
+		t.Fatal("HashJSON() accepted a second JSON value")
+	}
+}
+
+func TestLoadDefinitionRejectsTrailingData(t *testing.T) {
+	if _, err := LoadDefinition(bytes.NewBufferString(`{} {}`)); err == nil {
+		t.Fatal("LoadDefinition() accepted a second JSON value")
+	}
+}
 
 var (
 	seedSpace = uuid.MustParse("11111111-1111-1111-1111-111111111111")
@@ -130,6 +143,33 @@ func TestAtMatchesStream(t *testing.T) {
 		if got, want := string(marshalInstance(t, at)), string(marshalInstance(t, inst)); got != want {
 			t.Fatalf("At(%d) != Stream()[%d]", i, i)
 		}
+	}
+}
+
+func TestRecordUpdatesFollowConfiguredRange(t *testing.T) {
+	cfg := testConfig(t, 7)
+	cfg.RecordUpdates = IntRange{Min: 1, Max: 3}
+	g := mustGenerator(t, cfg)
+	want := []int{1, 2, 3, 1, 2, 3, 1}
+	for i, wantCount := range want {
+		instance, err := g.At(i)
+		if err != nil {
+			t.Fatalf("At(%d) = %v", i, err)
+		}
+		if instance.UpdateCount != wantCount {
+			t.Errorf("At(%d).UpdateCount = %d, want %d", i, instance.UpdateCount, wantCount)
+		}
+	}
+}
+
+func TestRecordUpdatesDefaultToOne(t *testing.T) {
+	g := mustGenerator(t, testConfig(t, 1))
+	instance, err := g.At(0)
+	if err != nil {
+		t.Fatalf("At(0) = %v", err)
+	}
+	if instance.UpdateCount != 1 {
+		t.Fatalf("At(0).UpdateCount = %d, want 1", instance.UpdateCount)
 	}
 }
 
