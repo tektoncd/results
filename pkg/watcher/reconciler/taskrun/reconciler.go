@@ -15,6 +15,7 @@ import (
 	"github.com/tektoncd/pipeline/pkg/client/clientset/versioned"
 	taskrunreconciler "github.com/tektoncd/pipeline/pkg/client/injection/reconciler/pipeline/v1/taskrun"
 	v1 "github.com/tektoncd/pipeline/pkg/client/listers/pipeline/v1"
+	"github.com/tektoncd/results/pkg/watcher/logs"
 	"github.com/tektoncd/results/pkg/watcher/reconciler"
 
 	resultsannotation "github.com/tektoncd/results/pkg/watcher/reconciler/annotation"
@@ -37,14 +38,14 @@ type Reconciler struct {
 	// kubeClientSet allows us to talk to the k8s for core APIs
 	kubeClientSet kubernetes.Interface
 
-	resultsClient  pb.ResultsClient
-	logsClient     pb.LogsClient
-	taskRunLister  v1.TaskRunLister
-	pipelineClient versioned.Interface
-	cfg            *reconciler.Config
-	metrics        *metrics.Recorder
-	taskRunMetrics *taskrunmetrics.Recorder
-	configStore    *config.Store
+	resultsClient      pb.ResultsClient
+	logsClientProvider *logs.ClientProvider
+	taskRunLister      v1.TaskRunLister
+	pipelineClient     versioned.Interface
+	cfg                *reconciler.Config
+	metrics            *metrics.Recorder
+	taskRunMetrics     *taskrunmetrics.Recorder
+	configStore        *config.Store
 }
 
 // Check that our Reconciler implements taskrunreconciler.Interface and taskrunreconciler.Finalizer
@@ -80,7 +81,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, tr *pipelinev1.TaskRun) 
 		TaskRunInterface: r.pipelineClient.TektonV1().TaskRuns(tr.Namespace),
 	}
 
-	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClient, taskRunClient, r.cfg)
+	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClientProvider.Get(), taskRunClient, r.cfg)
 	dyn.AfterDeletion = func(ctx context.Context, object results.Object) error {
 		tr, ok := object.(*pipelinev1.TaskRun)
 		if !ok {
@@ -155,7 +156,7 @@ func (r *Reconciler) finalize(ctx context.Context, tr *pipelinev1.TaskRun, rerr 
 
 	// If logsClient isn't nil, it means we have logging storage enabled
 	// and we can't use finalizers to coordinate deletion.
-	if r.logsClient != nil {
+	if r.logsClientProvider.Get() != nil {
 		return nil
 	}
 

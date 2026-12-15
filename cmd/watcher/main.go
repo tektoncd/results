@@ -20,6 +20,7 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,12 +38,15 @@ import (
 	v1alpha2pb "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
 	"golang.org/x/oauth2"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/backoff"
+	grpcbackoff "google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/credentials/oauth"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
@@ -51,6 +55,7 @@ import (
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/injection"
 	"knative.dev/pkg/injection/sharedmain"
+	"knative.dev/pkg/logging"
 	"knative.dev/pkg/signals"
 	_ "knative.dev/pkg/system/testing"
 )
@@ -89,6 +94,9 @@ var (
 	forwardBuffer                = flag.Duration("forward_buffer", 150*time.Second, "This determines duration since completion time of TaskRun to wait for forwarder to finish")
 	managedByValues              = flag.String("managed_by_values", "", "Comma-separated list of additional spec.managedBy values the watcher will process. Runs with unset, empty, whitespace-only or \"tekton.dev/pipeline\" managedBy values are always accepted.")
 	requiredAnnotations          = newAnnotationFlag("required_annotation", "Repeatable flag. Use \"key=value\" to require an exact match, or just \"key\" to require existence of the annotation regardless of its value. The stored annotation is always implicitly required.")
+	// Retry indefinitely. Steps controls how many times the delay grows before
+	// remaining at Cap; it does not limit the number of retry attempts.
+	logsClientRetryBackoff = wait.Backoff{Duration: time.Second, Factor: 2, Jitter: 0.2, Steps: 6, Cap: 30 * time.Second}
 )
 
 // withResyncPeriod returns a context carrying the informer resync period.
@@ -132,13 +140,11 @@ func main() {
 	}()
 	results := v1alpha2pb.NewResultsClient(conn)
 
-	// Inject Logs client to context if Logs API is enabled here and in API server
+	// Discover Logs API support without blocking controller and health probe startup.
 	if *logsAPI {
-		ctx, err = logs.WithContext(ctx, conn)
-		if err != nil {
-			log.Printf("Unable to inject logs client, logs will not be stored: %v", err)
-			*logsAPI = false
-		}
+		var logsClientProvider *logs.ClientProvider
+		ctx, logsClientProvider = logs.WithClientProvider(ctx)
+		go discoverLogsClient(ctx, conn, logsClientProvider, logs.WithContext, logsClientRetryBackoff)
 	} else {
 		log.Printf("logs disable in watcher")
 	}
@@ -199,6 +205,61 @@ func main() {
 	)
 }
 
+func discoverLogsClient(
+	ctx context.Context,
+	conn *grpc.ClientConn,
+	provider *logs.ClientProvider,
+	inject func(context.Context, *grpc.ClientConn) (context.Context, error),
+	retry wait.Backoff,
+) {
+	logsCtx, err := withLogsClient(ctx, conn, inject, retry)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, logs.ErrLogsServiceNotEnabled) {
+			logging.FromContext(ctx).Info("Logs API is not enabled in the server; logs will not be stored")
+		} else {
+			logging.FromContext(ctx).Warnf("Unable to inject Logs client; logs will not be stored: %v", err)
+		}
+		return
+	}
+	provider.Set(logs.Get(logsCtx))
+}
+
+func withLogsClient(
+	ctx context.Context,
+	conn *grpc.ClientConn,
+	inject func(context.Context, *grpc.ClientConn) (context.Context, error),
+	retry wait.Backoff,
+) (context.Context, error) {
+	for {
+		logsCtx, err := inject(ctx, conn)
+		if err == nil {
+			return logsCtx, nil
+		}
+		if errors.Is(err, logs.ErrLogsServiceNotEnabled) {
+			return ctx, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctx, ctxErr
+		}
+		if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
+			return ctx, fmt.Errorf("non-retryable Logs API discovery error: %w", err)
+		}
+
+		delay := retry.Step()
+		logging.FromContext(ctx).Warnf("Unable to discover Logs API, retrying in %s: %v", delay, err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func connectToAPIServer(apiAddr string, authMode string) (*grpc.ClientConn, error) {
 	// Load TLS certs
 	certs, err := loadCerts()
@@ -208,7 +269,7 @@ func connectToAPIServer(apiAddr string, authMode string) (*grpc.ClientConn, erro
 	cred := credentials.NewClientTLSFromCert(certs, "")
 
 	connectParams := grpc.ConnectParams{
-		Backoff:           backoff.DefaultConfig,
+		Backoff:           grpcbackoff.DefaultConfig,
 		MinConnectTimeout: 1 * time.Minute,
 	}
 

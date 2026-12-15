@@ -56,15 +56,15 @@ func NewControllerWithConfig(ctx context.Context, resultsClient pb.ResultsClient
 	}
 
 	c := &Reconciler{
-		kubeClientSet:  kubeclient.Get(ctx),
-		resultsClient:  resultsClient,
-		logsClient:     logs.Get(ctx),
-		taskRunLister:  lister,
-		pipelineClient: pipelineclient.Get(ctx),
-		cfg:            cfg,
-		configStore:    configStore,
-		metrics:        metrics.NewRecorder(),
-		taskRunMetrics: taskRunMetrics,
+		kubeClientSet:      kubeclient.Get(ctx),
+		resultsClient:      resultsClient,
+		logsClientProvider: logs.ClientProviderFromContext(ctx),
+		taskRunLister:      lister,
+		pipelineClient:     pipelineclient.Get(ctx),
+		cfg:                cfg,
+		configStore:        configStore,
+		metrics:            metrics.NewRecorder(),
+		taskRunMetrics:     taskRunMetrics,
 	}
 
 	managedByFilter := reconciler.TaskRunFilterFunc(cfg.AllowedManagedByValues)
