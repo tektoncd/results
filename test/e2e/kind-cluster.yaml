@@ -28,4 +28,4 @@ nodes:
   extraPortMappings:
     # API gRPC and REST server
     - containerPort: 30080
-      hostPort: ${KIND_HOST_PORT}
+      hostPort: 8080
