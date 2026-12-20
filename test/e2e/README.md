@@ -42,7 +42,13 @@ this environment.
 | Environment variable | Description              | Default                                                                                      |
 |----------------------|--------------------------|----------------------------------------------------------------------------------------------|
 | KIND_CLUSTER_NAME    | KIND cluster name to use | tekton-results                                                                               |
+| KIND_HOST_PORT       | Host port for the Results API | 8080                                                                                     |
 | KIND_IMAGE           | KIND node image to use   | kindest/node:v1.25.3@sha256:f52781bc0d7a19fb6c405c2af83abfeb311f130707a0e219175677e366cc45d1 |
+
+Use distinct cluster names and host ports to run two clusters side by side.
+Set `API_SERVER_ADDR` to the matching Results endpoint for each test run.
+For parallel installs, use separate `KUBECONFIG`, `SSL_CERT_PATH`, and
+`SA_TOKEN_PATH` values so each install uses its own context and credentials.
 
 ### `01-install.sh`
 
