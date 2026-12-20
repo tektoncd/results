@@ -54,7 +54,7 @@ cat <<EOF
 
 Tier-1 environment ready.
 
-  API_SERVER_ADDR=https://localhost:8080
+  API_SERVER_ADDR=https://localhost:${KIND_HOST_PORT:-8080}
   SSL_CERT_PATH=${SSL_CERT_PATH:-/tmp/tekton-results/ssl}
   SA_TOKEN_PATH=${SA_TOKEN_PATH:-/tmp/tekton-results/tokens}
 
