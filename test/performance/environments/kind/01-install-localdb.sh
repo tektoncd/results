@@ -31,9 +31,7 @@ NAMESPACE="tekton-pipelines"
 export SSL_INCLUDE_LOCALHOST=${SSL_INCLUDE_LOCALHOST:-"true"}
 
 echo "Installing Tekton Results (performance deployment)..."
-performance_kustomization="${ROOT}/test/performance/kustomize"
-TEKTON_RESULTS_KUSTOMIZATION="${performance_kustomization}" \
-"${ROOT}/test/e2e/01-install.sh"
+"${ROOT}/test/e2e/01-install.sh" performance
 
 echo "Applying Postgres performance tuning..."
 kubectl create configmap postgres-tuning \
