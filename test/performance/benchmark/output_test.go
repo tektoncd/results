@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/tektoncd/results/test/performance/generator"
@@ -91,6 +92,7 @@ func TestEmitReportWritesStdout(t *testing.T) {
 
 func TestEmitReportStdoutFailure(t *testing.T) {
 	cfg := testRunConfig()
+	cfg.OutputPath = filepath.Join(t.TempDir(), "nested", "store.json")
 	_, err := captureStdout(t, func() error {
 		if err := os.Stdout.Close(); err != nil {
 			return err
@@ -99,6 +101,13 @@ func TestEmitReportStdoutFailure(t *testing.T) {
 	})
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("emitReport() = %v, want closed stdout error", err)
+	}
+	saved, err := os.ReadFile(cfg.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(saved) {
+		t.Fatal("report file must remain valid after stdout fails")
 	}
 }
 

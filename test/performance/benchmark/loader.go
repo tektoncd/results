@@ -33,7 +33,7 @@ import (
 // create child Records) so the seed is produced through exactly the surface the
 // benchmark measures.
 func loadSeed(ctx context.Context, gc pb.ResultsClient, cfg *RunConfig) (*metrics.MetricSet, *generator.DatasetDefinition, *sendLog, error) {
-	g, err := newGenerator(cfg, false)
+	g, err := newGenerator(cfg, seedPartition)
 	if err != nil {
 		return nil, nil, nil, err
 	}

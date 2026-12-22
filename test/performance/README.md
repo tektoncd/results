@@ -1,6 +1,7 @@
 # Tekton Results — Performance Benchmark Framework
 
 A repeatable benchmark for measuring **store** (write/ingest) and **query**
+
 (read/list) performance of Tekton Results — separately and in parallel — always
 starting from an identical, versioned seed dataset. It drives the **real deployed
 API** only (gRPC for writes, REST/gRPC for reads); it never touches the database
@@ -106,20 +107,19 @@ go run ./test/performance/benchmark mixed  \
 | --------- | ---------------------------------------------------------------------- |
 | `load`    | Benchmarks the gRPC loading throughput of the seed dataset via the API; `--verify` checks row counts against the golden definition. |
 | `store`   | Write/ingest — benchmarks the watcher lifecycle (CreateResult → CreateRecord(pending) → 1–3 UpdateRecord → UpdateResult → 2–15 child records) over the **live** UID range. |
-| `query`   | Read/list — a fixed CEL query mix (by status, recent window, by type, by label) against the **seed** range, paginated. `--transport grpc\|rest\|both`. |
+| `query`   | Read/list — a weighted CEL query mix against the **seed** namespaces, paginated. `--transport grpc\|rest\|both`. |
 | `mixed`   | Writers (live range) and readers (seed range) in parallel; sized by `--read-ratio`/`--write-ratio`. |
 | `dataset` | Emits the golden `DatasetDefinition` JSON — no cluster required. |
+| `derive`  | Turns raw KubeArchive access logs into an anonymized query-mix spec — no cluster required. |
+| `compare` | Diffs two JSON reports and flags regressions; exits non-zero when the gate fails — no cluster required. |
 
-`load`, `store`, `query`, and `mixed` print the JSON benchmark report to stdout
-only — there is no `--output` flag. Redirect stdout yourself if you want to keep
-a report, e.g. `... store ... > store.json`; it can also be piped directly to
-tools such as `jq`.
+`load`, `store`, `query`, and `mixed` print a single JSON report to stdout.
+Use `--output <file>` to save the same report to a file.
 
 `load` and `store` accept `--debug`, which prints the per-instance send log
 (instance UIDs, record names, and operation status codes) to stderr after the
-run — a debugging aid for ingest verification, not part of the report contract
-on stdout. It is printed before `--verify` runs, so it's available even if
-verification fails.
+run. With `--output`, it also saves the log beside the report as
+`<name>.sendlog.json`. The report and log are available even if seed verification fails.
 
 Every `load` report includes `metrics.seed_load` with `total_instances`,
 `failed_instances`, and `error_rate_percent`.
@@ -133,22 +133,14 @@ for how to find the underlying error in API and Postgres logs.
 
 ## Cleaning up write data between runs
 
-`store` and `mixed` write to a deterministic **live** UID range derived only
-from `--seed`, `--count`, and `--namespaces` (see
-[Dataset determinism](#dataset-determinism)) — not from anything unique to the
-invocation. Running `store` or `mixed` again against a cluster that already has
-that live range loaded reuses the exact same Result/Record names, so
-`create_result`, `create_record`, and `create_child_record` all return
-`AlreadyExists`. `create_result` and `create_child_record` tolerate this (the
-report's `by_op` error counts still show it as a raw API status, even though it
-doesn't count as a failed instance), but `create_record` does not: on a rerun it
-fails outright, and every `update_record` call for that instance then fails with
-`FailedPrecondition` because there is no record left to update. A stale live
-range makes a rerun's metrics unreliable, not just noisy — clear it first.
+`store` and `mixed` use separate deterministic write UID partitions in
+`live-ns-*` namespaces. Query and mixed readers use the `ns-*` seed namespaces.
+Running the same write mode again on the same database reuses its names, so
+creates return `AlreadyExists` and the reports fail comparison validation.
 
-Against the bundled local-DB deployment, truncate the write tables (this clears
-rows, not the schema, and is safe to run between any two write-benchmark
-invocations):
+Before repeating a measurement, use a fresh disposable database and load the
+same seed dataset. On the bundled database in a **disposable benchmark
+cluster**, you can clear the write tables and then rerun the seed load.
 
 ```bash
 kubectl exec -n tekton-pipelines statefulset/tekton-results-postgres -- \
@@ -209,9 +201,9 @@ assigned to readers, and at least one worker of each type is always kept.
 
 The generator is seeded (`math/rand/v2` PCG per index) and uses a fixed absolute
 time window — never `time.Now()` — so a given `(seed, count, namespaces)` always
-produces byte-identical objects and a stable `content_hash`. Seed data and live
-(store/mixed) data draw UIDs from **disjoint** ranges so writes never collide with
-loaded reads. See [`datasets/seed-small.md`](datasets/seed-small.md) for the
+produces byte-identical objects and a stable `content_hash` for each partition.
+Reports record the write UID space for store and mixed, and the schedule hash
+for query mode. See [`datasets/seed-small.md`](datasets/seed-small.md) for the
 tier-1 spec and golden fingerprint.
 
 Templates are anonymized real PipelineRun/TaskRun manifests dropped into
@@ -224,7 +216,7 @@ realistic child-record size spread rather than repeating one identical TaskRun.
 ## Report schema
 
 Every run emits a JSON `Report` (`report.SchemaVersion`) — the comparison input
-for later runs:
+for runs:
 
 ```jsonc
 {
@@ -245,7 +237,7 @@ for later runs:
       "total_instances": 1000, "failed_instances": 0, "error_rate_percent": 0
     },
     "by_op": {
-      "create_record": { "count": 1000, "errors": 0, "error_codes": {},
+      "create_record": { "count": 1000, "errors": 0, "exit_codes": {},
         "p50_ms": 3.1, "p90_ms": 7.4, "p99_ms": 19.0,
         "min_ms": 1.2, "max_ms": 41.0, "mean_ms": 4.0 }
     }
@@ -358,10 +350,91 @@ is unchanged because it only talks to the API.
 
 ## Comparing runs
 
-Reports are self-describing (git commit, dataset hash, tier, DB backend). To
-compare two runs, diff `metrics.by_op[*].p99_ms` and `throughput_per_sec` for the
-same `mode` and `dataset_hash`. Guideline variance for a pass/fail gate is ±10% on
-p99.
+```bash
+go run ./test/performance/benchmark compare baseline.json candidate.json
+go run ./test/performance/benchmark compare --threshold 0.15 baseline.json candidate.json
+```
+
+`compare` requires successful operation samples and matching tier, mode,
+dataset version and hash, workload configuration, and operation names.
+It exits nonzero for invalid reports or when per-operation p99 rises or
+throughput falls by more than the threshold (10% by default). Reports sample
+calls that complete within the measurement window, including API errors.
+
+See the [OpenShift runbook](environments/openshift/README.md#establishing-and-using-baselines)
+for collecting and promoting Tier 2 baselines.
+
+## Query workload (derived from KubeArchive logs)
+
+The `query` driver replays a **query mix derived from real KubeArchive deployment
+access logs** rather than a hand-guessed set. The committed spec lives at
+[`benchmark/workload/querymix.yaml`](benchmark/workload/querymix.yaml) and is embedded
+in the binary, so `query` is spec-driven with no extra flags.
+
+The spec is **anonymized**: it records only operation types, resource kinds,
+label-selector *keys*, page-size distribution, and namespace fan-out as counts and
+weights. Raw namespaces, label values, tokens, hostnames, and UIDs are never
+stored, so no identifiers from the source deployment leak into the repo. Regenerate
+it from logs with `derive` (raw logs are never committed):
+
+```bash
+go run ./test/performance/benchmark derive --input access.log --output test/performance/benchmark/workload/querymix.yaml
+```
+
+### Capturing a real access log
+
+`derive` reads the KubeArchive API server's **structured (slog) access log** — the
+`msg="Served request"` lines emitted by `pkg/middleware/logging.go`, where the verb
+and URL-encoded path are discrete `method=`/`path=` fields. Non-access-log noise
+(klog throttling, http2 preface errors, trace-export failures), write verbs, and
+health/metrics paths are ignored automatically, so the raw log needs no
+pre-cleaning. Capture a representative window from a cluster with real traffic:
+
+```bash
+# From pod logs (needs enough retention to cover a busy window):
+kubectl -n kubearchive logs deploy/kubearchive-api-server --since=3h > access.log
+# On production, prefer the central logging backend (Loki/Splunk/Vector) for the
+# kubearchive-api-server component so the window isn't truncated by log rotation.
+```
+
+Treat `access.log` as **sensitive** (it contains real namespaces, label values, and
+UIDs) and keep it **outside the repo** — only the derived, anonymized spec is
+committed. After deriving, verify nothing leaked before committing `querymix.yaml`:
+
+```bash
+go run ./test/performance/benchmark derive --input access.log --output test/performance/benchmark/workload/querymix.yaml
+grep -Ei '<a-real-namespace>|<a-real-app>|[0-9a-f]{8}-[0-9a-f]{4}' test/performance/benchmark/workload/querymix.yaml  # expect no matches
+```
+
+An anonymized sample log ships at
+[`benchmark/workload/testdata/sample-access.log`](benchmark/workload/testdata/sample-access.log)
+and reproduces the committed spec. Override the spec per-run with
+`--query-spec <file>`, or fall back to the historic hardcoded mix with
+`--legacy-queries`. Native Kubernetes-style API replay (namespaces/kind paths) is
+out of scope until that API lands (epic Stories 14–16); today each spec operation
+is mapped to the closest Results/Records query. Name and UID operations map to
+a type-filtered first page and appear as `list_records_first_page`. The schedule
+interleaves operation, page-size, and namespace weights so short timed runs
+sample the mix.
+
+## Tier-2 (ephemeral OpenShift)
+
+Tier 2 is a multi-node ephemeral OpenShift cluster with a 5–10 GB dataset, run
+inside a ~90-minute session budget — large enough to expose planner regressions,
+index bloat, and lock contention that tier-1 kind (<1 GB) cannot. The phase scripts
+live in [`environments/openshift/`](environments/openshift/README.md); each accepts
+`--cluster kind|openshift` (default `openshift`) so the whole pipeline can be
+dry-run on kind before booking cluster time.
+
+```bash
+cd test/performance/environments/openshift
+export BENCH_CLUSTER=openshift          # or: kind, for a local dry run
+./00-install.sh && ./01-load.sh && ./02-benchmark.sh
+```
+
+The default profile uses a 1 GiB PostgreSQL volume. Capturing a 5–10 GB baseline
+requires a larger live OpenShift deployment. The [runbook](environments/openshift/README.md)
+describes the storage and promotion requirements.
 
 ## Tests
 
@@ -370,15 +443,22 @@ go test ./test/performance/...
 ```
 
 Covers generator determinism and distributions, UID non-overlap, metrics
-percentile math, report round-trip, and benchmark workload wiring.
+percentile math, report round-trip, workload scheduling, and comparison gates.
 
 ## Smoke tests
 
-The CI smoke run stands up local-db kind, loads `seed-small`, then runs `store|query|mixed` capped
-at 1k records and asserts each emits valid JSON.
+The smoke run stands up local-db kind, loads `seed-small`, then runs
+`store|query|mixed` capped at 1k records and asserts each emits valid JSON. It is a
+functional check, **not** a performance gate.
 
 ```bash
+make performance-smoke
+# or directly:
 ./test/performance/environments/kind/03-smoke.sh
 ```
 
-Currently it can be executed manually, but later will be integrated to CI workflows (TBD).
+CI runs it on demand via the **Performance Smoke** GitHub Actions workflow
+(`workflow_dispatch`, see
+[`.github/workflows/performance-smoke.yaml`](../../.github/workflows/performance-smoke.yaml)),
+which stands up kind local-db and runs `make performance-smoke`. Tier-2 runs stay
+manual (they need a booked ephemeral OpenShift cluster).
