@@ -72,8 +72,10 @@ func buildNamespaces(n int) []string {
 // seed partition (used by the loader and read golden answers).
 func datasetConfig(cfg *RunConfig, live bool) generator.Config {
 	uids := generator.UIDPartition{Space: seedUIDSpace, Offset: 0}
+	recordUpdates := generator.IntRange{Min: 1, Max: 1}
 	if live {
 		uids = generator.UIDPartition{Space: liveUIDSpace, Offset: liveUIDOffset}
+		recordUpdates.Max = 3
 	}
 	return generator.Config{
 		Seed:          cfg.Seed,
@@ -85,6 +87,7 @@ func datasetConfig(cfg *RunConfig, live bool) generator.Config {
 		TimeWindow:    datasetWindow,
 		UIDs:          uids,
 		ChildTaskRuns: generator.IntRange{Min: cfg.ChildMin, Max: cfg.ChildMax},
+		RecordUpdates: recordUpdates,
 	}
 }
 

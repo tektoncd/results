@@ -65,7 +65,7 @@ func bindCommon(cmd *cobra.Command, cfg *RunConfig) {
 	f.IntVar(&cfg.DurationSec, "duration", 0, "query/mixed run duration in seconds (0 = count-bounded)")
 
 	f.Int64Var(&cfg.Seed, "seed", 42, "deterministic generator seed")
-	f.StringVar(&cfg.DatasetVersion, "dataset-version", "seed-small-v1", "dataset content version tag")
+	f.StringVar(&cfg.DatasetVersion, "dataset-version", "seed-small-v5", "dataset content version tag")
 	f.StringVar(&cfg.Dataset, "dataset", "seed-small", "named dataset tier")
 	f.IntVar(&cfg.Namespaces, "namespaces", 50, "number of namespaces to spread runs across")
 	f.IntVar(&cfg.ChildMin, "child-min", 2, "minimum child TaskRuns per PipelineRun")

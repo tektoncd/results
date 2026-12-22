@@ -22,6 +22,7 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"time"
 
@@ -149,8 +150,93 @@ func Write(w io.Writer, r *Report) error {
 // Read decodes a report from JSON.
 func Read(r io.Reader) (*Report, error) {
 	rep := &Report{}
-	if err := json.NewDecoder(r).Decode(rep); err != nil {
+	decoder := json.NewDecoder(r)
+	if err := decoder.Decode(rep); err != nil {
 		return nil, err
 	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("report contains more than one JSON value")
+		}
+		return nil, fmt.Errorf("reading trailing report data: %w", err)
+	}
 	return rep, nil
+}
+
+// Validate checks the fields required to use a benchmark report as acceptance
+// evidence. Non-OK results must exactly match expectedErrorCodes, including
+// duplicate entries for repeated failures; callers that omit it remain
+// fail-closed.
+func Validate(rep *Report, expectedErrorCodes ...string) error {
+	if rep.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("unsupported schema version %q, want %q", rep.SchemaVersion, SchemaVersion)
+	}
+	switch rep.Meta.Mode {
+	case "load", "store", "query", "mixed":
+	default:
+		return fmt.Errorf("unsupported benchmark mode %q", rep.Meta.Mode)
+	}
+	if rep.Meta.GitCommit == "" || rep.Meta.DatasetVersion == "" || rep.Meta.DatasetHash == "" || rep.Meta.Tier == "" {
+		return fmt.Errorf("git commit, dataset version, dataset hash, and tier are required")
+	}
+	if _, err := time.Parse(time.RFC3339, rep.Meta.StartedAt); err != nil {
+		return fmt.Errorf("invalid benchmark start time %q: %w", rep.Meta.StartedAt, err)
+	}
+	if rep.Config.Count <= 0 || rep.Config.Concurrency <= 0 {
+		return fmt.Errorf("count and concurrency must be positive")
+	}
+	if len(rep.Metrics.ByOp) == 0 {
+		return fmt.Errorf("at least one operation metric is required")
+	}
+	if rep.Metrics.TotalOps <= 0 {
+		return fmt.Errorf("at least one benchmark operation is required")
+	}
+	expectedErrors := make(map[string]int64, len(expectedErrorCodes))
+	for _, code := range expectedErrorCodes {
+		if code == "" || code == "OK" {
+			return fmt.Errorf("expected error code %q is invalid", code)
+		}
+		expectedErrors[code]++
+	}
+	var totalOps, totalErrors int64
+	actualErrors := make(map[string]int64, len(expectedErrors))
+	for name, operation := range rep.Metrics.ByOp {
+		if operation.Count <= 0 || operation.Errors < 0 {
+			return fmt.Errorf("benchmark operation %q has invalid counts", name)
+		}
+		var operationTotal, operationErrors int64
+		for code, count := range operation.ExitCodes {
+			if count < 0 {
+				return fmt.Errorf("benchmark operation %q has a negative %s response count", name, code)
+			}
+			operationTotal += count
+			if code != "OK" {
+				operationErrors += count
+				actualErrors[code] += count
+			}
+		}
+		if operationTotal != operation.Count || operationErrors != operation.Errors {
+			return fmt.Errorf("benchmark operation %q has inconsistent result counts", name)
+		}
+		totalOps += operation.Count
+		totalErrors += operation.Errors
+	}
+	if totalOps != rep.Metrics.TotalOps || totalErrors != rep.Metrics.TotalErrors {
+		return fmt.Errorf("benchmark aggregate operation counts are inconsistent")
+	}
+	if totalErrors != int64(len(expectedErrorCodes)) {
+		return fmt.Errorf("benchmark contains %d failed operations, expected %d", totalErrors, len(expectedErrorCodes))
+	}
+	for code, expected := range expectedErrors {
+		if actual := actualErrors[code]; actual != expected {
+			return fmt.Errorf("benchmark contains %d %s responses, expected %d", actual, code, expected)
+		}
+	}
+	for code, actual := range actualErrors {
+		if _, ok := expectedErrors[code]; !ok && actual > 0 {
+			return fmt.Errorf("benchmark contains %d unexpected %s responses", actual, code)
+		}
+	}
+	return nil
 }
