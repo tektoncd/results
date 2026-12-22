@@ -31,6 +31,7 @@ import (
 	pipelinerunreconciler "github.com/tektoncd/pipeline/pkg/client/injection/reconciler/pipeline/v1/pipelinerun"
 	pipelinev1listers "github.com/tektoncd/pipeline/pkg/client/listers/pipeline/v1"
 	pipelinev1beta1listers "github.com/tektoncd/pipeline/pkg/client/listers/pipeline/v1beta1"
+	"github.com/tektoncd/results/pkg/watcher/logs"
 	"github.com/tektoncd/results/pkg/watcher/reconciler"
 	resultsannotation "github.com/tektoncd/results/pkg/watcher/reconciler/annotation"
 	"github.com/tektoncd/results/pkg/watcher/reconciler/client"
@@ -54,7 +55,7 @@ type Reconciler struct {
 	kubeClientSet kubernetes.Interface
 
 	resultsClient      pb.ResultsClient
-	logsClient         pb.LogsClient
+	logsClientProvider *logs.ClientProvider
 	customRunLister    pipelinev1beta1listers.CustomRunLister
 	pipelineRunLister  pipelinev1listers.PipelineRunLister
 	taskRunLister      pipelinev1listers.TaskRunLister
@@ -100,7 +101,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, pr *pipelinev1.PipelineR
 		PipelineRunInterface: r.pipelineClient.TektonV1().PipelineRuns(pr.Namespace),
 	}
 
-	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClient, pipelineRunClient, r.cfg)
+	dyn := dynamic.NewDynamicReconciler(r.kubeClientSet, r.resultsClient, r.logsClientProvider.Get(), pipelineRunClient, r.cfg)
 	// Tell the reconciler to wait until all underlying TaskRuns and CustomRuns
 	// are ready for deletion before deleting the PipelineRun. This guarantees
 	// that the TaskRuns will not be deleted before their final state being
@@ -255,7 +256,7 @@ func (r *Reconciler) finalize(ctx context.Context, pr *pipelinev1.PipelineRun, r
 
 	// If logsClient isn't nil, it means we have logging storage enabled
 	// and we can't use finalizers to coordinate deletion.
-	if r.logsClient != nil {
+	if r.logsClientProvider.Get() != nil {
 		return nil
 	}
 
