@@ -13,7 +13,7 @@ cluster and a **live** Postgres instance.
 | Lister behavior (filter, sort, pagination via Postgres) | `lister_test.go` | Active |
 | Labels (normalized table, selector operators) | `labels_test.go` | Placeholder |
 | Metadata columns (text[], GIN indexes) | `migrations_test.go` | Placeholder |
-| golang-migrate migrations | `migrations_test.go` | Placeholder |
+| Deployed schema version and baseline structure | `migrations_test.go` | Active |
 | Relationships & retention | `relationships_test.go`, `retention_test.go` | Placeholder |
 
 ## Prerequisites
@@ -53,7 +53,9 @@ go test -v -count=1 -tags=e2e ./test/e2e/db/...
 ## Environment variables
 
 **CI path (`e2e.sh`):** The script constructs a single `DB_URL` and passes it
-to `go test`. The individual `POSTGRES_*` variables below are **not** used
+to `go test`, for these tests and then for the migration tests in
+`pkg/api/server/db/migrations/`, which run in temporary databases on the same
+server. The individual `POSTGRES_*` variables below are **not** used
 by the script.
 
 **Standalone / manual runs:** When `DB_URL` is not set, `db_test.go` falls

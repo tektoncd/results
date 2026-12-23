@@ -59,10 +59,37 @@ With that configuration, the CA certificate will be available in the
 container as "/etc/tls/db/ca.crt", so you set DB_SSLROOTCERT to that value.
 
 If the Retention Policy Agent is enabled, also mount the CA certificate into its
-deployment at the path specified by `DB_SSLROOTCERT`. Both the API server and
-the Retention Policy Agent read database settings only at startup. After
-changing `DB_SSLMODE`, `DB_SSLROOTCERT`, or the CA certificate, restart the pods
-for both components to apply the changes. See
+deployment at the path specified by `DB_SSLROOTCERT`.
+
+## The database migration Job
+
+The `tekton-results-db-migrate` Job connects to the database with the same
+settings, so it needs the same volume and volumeMount. Without the certificate
+it fails immediately with
+
+```text
+parse database connection settings: ... unable to read CA file: open /etc/tls/db/ca.crt: no such file or directory
+```
+
+The schema is then never migrated, and the API server and the Retention Policy
+Agent refuse to start until it is. A Job's pod template cannot be changed after
+the Job was created, so add the volume and volumeMount to the Job in the
+release file before applying it. If the Job already exists, delete it and
+create it again from the patched file:
+
+```sh
+kubectl delete job tekton-results-db-migrate -n tekton-pipelines --ignore-not-found
+kubectl apply -f release.yaml -l app.kubernetes.io/name=tekton-results-db-migrate
+kubectl wait job/tekton-results-db-migrate -n tekton-pipelines --for=condition=complete --timeout=10m
+```
+
+See [Database migrations](./database-migrations.md) for the full procedure.
+
+## Applying changes
+
+Both the API server and the Retention Policy Agent read database settings
+only at startup. After changing `DB_SSLMODE`, `DB_SSLROOTCERT`, or the CA
+certificate, restart the pods for both components to apply the changes. See
 [Applying database configuration changes](./external-database.md#applying-database-configuration-changes).
 
 The Tekton Results API tries to comment to the database on start, so you'll
