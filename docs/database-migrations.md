@@ -2,10 +2,11 @@
 
 Tekton Results stores its database schema as versioned SQL migrations in
 [`pkg/api/server/db/migrations`](../pkg/api/server/db/migrations). The
-migrations are compiled into the `results-admin` binary, which applies them.
+migrations are compiled into the `results-admin` image. Use the Kubernetes
+Job shipped with the target release for all schema administration. This
+keeps the SQL, recovery checks and administration commands together.
 The API server and the retention policy agent never change the schema. At
-startup they only read the recorded schema version and refuse to start if it
-is not compatible.
+startup they check compatibility using read-only queries.
 
 This page is for people who install and operate Tekton Results. Developers
 changing the schema should read the
@@ -39,28 +40,44 @@ changing the schema should read the
 
 ## Installing and upgrading
 
-Each release contains the `tekton-results-db-migrate` Job, which runs
-`results-admin migrate-up`. Apply the release as usual:
+The examples in this guide use the standalone namespace `tekton-pipelines`.
+If Tekton Results is installed in a different namespace, use that namespace
+in every command. On OpenShift, the Tekton Operator typically installs
+Tekton Results in `openshift-pipelines`.
+
+Each release contains the `tekton-results-db-migrate` Job. It runs
+`results-admin --wait-for-database=10m migrate-up` to wait for PostgreSQL
+and apply pending migrations. Apply the release as usual:
 
 ```sh
 kubectl apply -f release.yaml
 kubectl wait job/tekton-results-db-migrate -n tekton-pipelines --for=condition=complete --timeout=10m
 ```
 
-New API server pods exit with an explanatory message until the Job has
-completed, and Kubernetes restarts them. Pods of the previous release keep
-serving in the meantime.
+The wait timeout only limits how long `kubectl` waits. A healthy index build
+can take hours. Check [migration status](#recovering-from-a-failed-migration)
+before retrying. Schedule the Job on a node that can run uninterrupted.
+An eviction, node drain or restart can discard the entire build. A retry
+starts it from the beginning.
 
-If a pod of the Job fails, Kubernetes retries it in a new pod.
-`kubectl logs job/tekton-results-db-migrate` shows the logs of one pod only;
-to see all attempts, run:
+New API pods restart until the schema version they require is available.
+Pods of the previous release keep serving in the meantime.
+
+The Job does not retry a failed pod (`backoffLimit: 0`). If a migration
+fails or is cancelled, inspect the logs and [check the migration
+state](#recovering-from-a-failed-migration). Even a new release Job refuses
+to continue while the migration history is dirty.
 
 ```sh
-kubectl logs -n tekton-pipelines -l job-name=tekton-results-db-migrate --prefix
+kubectl logs job/tekton-results-db-migrate -n tekton-pipelines
 ```
 
-A finished Job, with its pods and logs, is kept for six hours and then
-deleted. A Job's pod template cannot be changed, so applying a different
+For standalone installs, collect logs within 24 hours of Job completion or
+failure. Kubernetes can then remove the Job and its pods. You can still
+inspect the database with a one-off `status` Job after the logs expire.
+The Tekton Operator removes the TTL and manages its own Job lifecycle.
+
+A Job's pod template cannot be changed, so applying a different
 release within that window fails with `spec.template: ... field is
 immutable` for this Job only; everything else in the release is applied.
 
@@ -70,8 +87,15 @@ ones, so it deletes and re-creates the Job itself as part of an upgrade;
 there, do not delete or replace `tekton-results-db-migrate` by hand, because
 the operator owns it and reverts the change.
 
-To resolve it, replace just the Job from the release file, which deletes it
-and creates it again, and runs the new release's `migrate-up`:
+For a standalone upgrade within 24 hours, you can delete the **finished**
+Job before applying the new release. Save its logs first.
+
+```sh
+kubectl delete job tekton-results-db-migrate -n tekton-pipelines
+```
+
+If you already applied the release and hit the immutable template error,
+replace only the finished Job from the new release file.
 
 ```sh
 kubectl apply -f release.yaml -l app.kubernetes.io/name=tekton-results-db-migrate --force
@@ -223,6 +247,9 @@ kubectl get job tekton-results-db-migrate -n tekton-pipelines -o json \
             .metadata.labels, .metadata.annotations, .spec.selector,
             .spec.template.metadata.labels)
         | .metadata.name = "results-db-migrate-pre-upgrade"
+        | .spec.backoffLimit = 0
+        | .spec.template.metadata.labels["app.kubernetes.io/version"] = "<new release version>"
+        | .spec.template.spec.containers[0].args = ["--wait-for-database=10m", "migrate-up"]
         | .spec.template.spec.containers[0].image = "<results-admin image of the new release>"' \
   | kubectl apply -f -
 kubectl wait job/results-db-migrate-pre-upgrade -n tekton-pipelines --for=condition=complete --timeout=30m
@@ -271,21 +298,32 @@ well, like the API server and the retention policy agent do; see
 
 | Command | Purpose |
 |---|---|
-| `status` | Print the recorded version, dirty flag, effective version, latest embedded version, the version this release requires (`required`) and the version the API server and retention policy agent will require (`effectiveRequired`, which differs from `required` while [the required version is overridden](#overriding-the-required-version)), as JSON. |
+| `status` | Print schema versions, runner, index health, progress and the next action as JSON. |
 | `check` | Exit non-zero unless the API server and retention policy agent can start against the database, taking an override of the required version into account. |
 | `migrate-up` | Apply all pending migrations. A database from a release without versioned migrations is adopted first if its tables match the baseline definition. A schema a later release has already migrated is left unchanged. |
+| `migrate-up --repair-interrupted` | Explicitly repair an eligible interruption and apply pending migrations under the same lock. |
+| `repair --dry-run` | Preview the proposed cleanup and history change without taking a migration lock or writing to the database. |
+| `repair` | Apply recovery immediately without a prompt. Run `migrate-up` afterward. |
+| `repair --index <name> --dry-run` | Preview recovery of one applied index without changing the database. |
+| `repair --index <name>` | Rebuild one missing or invalid managed index with clean migration history. |
+| `cancel-migration` | Cancel an active migration or named index repair and check the outcome. |
 | `migrate-to <version>` | Apply migrations up to `<version>`. Downgrades are refused. |
 
 Place global flags before the command, as in
 `results-admin --connect-timeout=20s migrate-up`. The timeouts are
 `--connect-timeout` (default `10s`), `--lock-timeout` (default `30s`) and
 `--statement-timeout` (default unlimited).
-Only one migration runs at a time; a second one waits for the lock up to
-`--lock-timeout` and then fails. `--lock-timeout` does not decide how long a
-schema change may wait for a table: each migration states that itself, because
-building an index without blocking writers has to wait as long as it takes
-while other schema changes must give up quickly. Raising `--lock-timeout` does
-not make schema changes more patient, and it can make a long index build fail. `--wait-for-database` (default `0`) keeps
+A second runner waits up to `--lock-timeout` for the migration lock.
+With `--lock-timeout=0`, the migration lock still has a 30-second limit.
+Standalone repair refuses a busy migration lock immediately.
+
+Ordinary schema migrations set a local lock timeout of up to 30 seconds.
+Concurrent index creation and removal wait for other transactions without
+a lock timeout, including during repair. No special flags are needed for
+a busy database. An explicit `--statement-timeout` still limits total runtime
+per statement.
+
+`--wait-for-database` (default `0`) keeps
 retrying for the given duration while the database is not reachable yet,
 for example while it is still starting; rejected logins and other errors
 fail immediately. A connection attempt still in progress when that duration
@@ -335,25 +373,145 @@ without waiting.
 
 ## Recovering from a failed migration
 
-Run `results-admin status` using the migration Job's image and database
-settings. In the cluster, use a one-off Pod with the same ConfigMap and
-Secret as the Job. Check the Job and its logs too.
+### Inspect the release Job
 
-- If `dirty` is false, resolve the reported error and
-  [re-create the migration Job](#changing-the-database-after-installation)
-  if it exhausted its retries.
-- If `dirty` is true, the migration may still be running. Wait for it to
-  finish. The runner sets this flag before executing the SQL and clears it
-  only after recording success.
-- If the runner has stopped and `dirty` remains true, save the status output
-  and Job logs for your database administrator. Both migration commands
-  refuse to change a dirty database. This version of `results-admin` has
-  no recovery command. Do not mark a version complete based on the flag
-  alone. The SQL may have committed or rolled back.
+Use the Job manifest from the release being installed. Keep the database
+settings, Secret, CA mounts and migration role of your installation.
+Connect directly to PostgreSQL. Transaction and statement pooling can move
+a query away from the session holding the migration lock.
 
-While the database is dirty at version N, the API server and retention
-policy agent can start if they require at most version N−1. See
-[Releases that raise the required version](#releases-that-raise-the-required-version).
+To inspect state even after Job logs expire, create a one-off Job from the
+release file. For example, with `yq` v4 and `kubectl`:
+
+```sh
+job=$(yq 'select(.kind == "Job" and .metadata.name == "tekton-results-db-migrate") |
+  del(.metadata.name, .metadata.labels) |
+  .metadata.generateName = "results-admin-" |
+  .spec.backoffLimit = 0 |
+  .spec.template.spec.containers[0].args = ["status"]' release.yaml |
+  kubectl create -n tekton-pipelines -f - -o name)
+kubectl logs -n tekton-pipelines -f "$job"
+```
+
+The table below shows the command inside the Job. To take the next step,
+repeat the example with the corresponding arguments, for example
+`["repair", "--dry-run"]` or `["migrate-up"]`. Keep the image and Pod
+version label from the same release. Each invocation creates a new Job.
+
+| State | Meaning | Next command |
+|---|---|---|
+| `uninitialized-empty` | No migration history or Results tables | `results-admin migrate-up` |
+| `uninitialized-legacy` | Tables exist and need validation before adoption | `results-admin migrate-up` |
+| `clean` | Pending migrations | `results-admin migrate-up` |
+| `clean` | All migrations recorded | `results-admin check` |
+| `ahead` | A newer release already migrated this database | `results-admin check` |
+| `uninitialized-empty` | A runner holds the lock before initialization | `results-admin status` |
+| `uninitialized-legacy` | A runner holds the lock during adoption | `results-admin status` |
+| `clean` | A runner holds the lock or an index is being built | `results-admin status` |
+| `ahead` | A runner holds the lock on a newer schema | `results-admin status` |
+| `clean` | An applied managed index needs recovery | `results-admin repair --index <name>` |
+| `clean` | A managed index name collides with another object or its table is missing | `""` |
+| `interrupted` | An index or table does not match the interrupted migration | `""` |
+| `invalid-history` | Migration history contains multiple rows or a nonpositive version | `""` |
+| `migrating` | A migration is running | `results-admin status` |
+| `interrupted` | No runner owns the migration and it is safe to repair | `results-admin repair` |
+| `interrupted` | A build is active, recovery is unsafe or a newer image is needed | `results-admin status` |
+
+Read `message` for the reason behind `next`. A runner can hold the lock
+between files even while history is clean. Check status again in that case.
+If the image is too old, repeat the status Job with the upgrading release's
+image. An empty `next` (`""`) means there is no safe automatic recovery
+command. Save status and Job logs for Tekton Results support. If someone
+manually created a conflicting object, ask its creator to resolve the
+collision and recheck status. For `invalid-history`, `status` returns JSON
+and exits successfully. Startup checks and migration commands refuse
+malformed history. Do not edit the migration history manually.
+
+An invalid index created manually does not change `next`. Ask its creator
+to investigate. If all migrations are complete and no managed index needs
+repair, `next` remains `results-admin check`.
+
+The JSON includes `initialized`, `version`, `dirty`, `effective`, `latest`,
+`required` and `effectiveRequired` (including any override). A dirty row
+means work started. Only the migration lock tells you whether a runner is
+still present. The `runner` field reports its PID, application, activity,
+query elapsed time and wait event when visible. Match that PID to
+`builds` for the phase and block counters. Counters can reset between
+phases. Some details are hidden from other database roles.
+
+If the Pod is gone but the same runner remains `idle`, wait five minutes
+and repeat `status`. PostgreSQL 14 and later close idle migration sessions
+after that interval. Active statements can take hours. If the idle holder
+persists, save the report and Job logs for Tekton Results support.
+
+### Recover one index
+
+`indexesReady` reports whether the release's managed concurrent indexes have
+been verified. A compatible schema alone does not guarantee index readiness.
+Inspect `indexes` for each index's state. A usable index is `present` and a
+live build is `building`. An index from a pending migration can be `missing`
+until you run `migrate-up`. Resolve interrupted migrations first.
+
+Names beginning with `tekton_results_` are reserved for managed indexes.
+A conflicting definition detected before a build leaves history at the
+previous clean version. Results never removes a conflicting object.
+
+With clean history, follow the exact `next` command for a `missing` or
+`invalid` index from an applied migration. Pause independent schema changes.
+For example, if `status` names `tekton_results_records_by_uid`, use these arguments in
+separate Jobs with the same release image.
+
+1. Optionally preview with `["repair", "--index", "tekton_results_records_by_uid", "--dry-run"]`.
+2. Run `["repair", "--index", "tekton_results_records_by_uid"]` to recreate and verify it.
+3. Run `["status"]` again. Repeat for the next index if needed.
+
+Each repair leaves migration history unchanged. If a build is interrupted,
+check status and repeat the named repair when ready. A `mismatched` index
+or a missing target table requires Tekton Results support. Repair refuses
+to build an index on a table in a different schema. It preserves healthy,
+unique, constraint-backed and unrelated indexes.
+
+### Stop or recover a migration
+
+Inspect Job logs and run `["status"]` to check progress. A long wait alone
+does not prove a runner is stuck. To stop an active migration or a named
+index repair, run `["cancel-migration"]` in a separate Job using the same
+release and migration role. It immediately requests cancellation of the
+verified active statement. Check status again because the operation can
+finish during cancellation.
+
+After confirmed cancellation the stopped Job fails and does not retry.
+
+- A migration leaves dirty history. Explicitly repair it before replay.
+- A named repair leaves history clean. During its drop or build,
+  `runner.repairIndex` identifies the index. When ready, repeat the
+  `repair --index` command recommended by status if the index still needs
+  work. A plain `repair` is only for dirty history.
+
+If a Job failed before a migration started and history is clean, you can
+run `["migrate-up"]` again without repair.
+
+When you are ready to resume an eligible interrupted migration, pause
+independent schema changes. Optionally preview the repair with
+`["repair", "--dry-run"]`. Choose one of these recovery paths.
+
+- Run `["migrate-up", "--repair-interrupted"]` in a one-off Job to repair
+  and replay under the same lock.
+- Run `["repair"]` to restore clean history, then run `["migrate-up"]` in
+  another Job when ready to replay.
+
+Both paths recheck the database under lock, remove only invalid indexes
+matching the interrupted migration's expected definition and restore the
+previous clean version. For version 1, repair removes the history row.
+On replay, the Job validates and adopts the baseline tables if they
+committed, or creates them if the baseline rolled back.
+
+If the Job reports a permissions error, check ownership and grants. For
+storage exhaustion, free space before retrying. After a database shutdown
+or connection loss, reconnect and check status. For login or TLS errors,
+check the Secret, hostname and CA mount. A lock timeout can roll back DDL
+or leave an invalid index. Check status before retrying. Keep the underlying
+database error from the Job logs for support.
 
 ## Overriding the required version
 

@@ -102,7 +102,7 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname=current_schema()) AND c.relkind = 'r'
   AND c.relname = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped`
 
 // Expression and partial indexes report no plain column list and never match
@@ -118,7 +118,7 @@ FROM pg_index i
 JOIN pg_class c ON c.oid = i.indrelid
 JOIN pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_am am ON am.oid = ic.relam
-WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ANY($1)`
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname=current_schema()) AND c.relname = ANY($1)`
 
 // Primary keys and unique constraints are validated through their indexes;
 // NOT NULL constraints through columns. A referenced table in another schema
@@ -140,7 +140,7 @@ SELECT c.relname, k.conname, k.contype, k.convalidated,
 FROM pg_constraint k
 JOIN pg_class c ON c.oid = k.conrelid
 LEFT JOIN pg_class rc ON rc.oid = k.confrelid
-WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ANY($1)
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname=current_schema()) AND c.relname = ANY($1)
   AND k.contype NOT IN ('p', 'u', 'n')`
 
 // ValidateStructure checks that the baseline Results schema is present and
@@ -155,7 +155,7 @@ func ValidateStructure(ctx context.Context, q Queryer) error {
 	for k, v := range baselineColumns {
 		wantColumns[k] = v
 	}
-	err := eachRow(ctx, q, columnsQuery, func(rows *sql.Rows) error {
+	err := eachRow(ctx, q, baselineTables, columnsQuery, func(rows *sql.Rows) error {
 		var table, name string
 		var got column
 		if err := rows.Scan(&table, &name, &got.Type, &got.NotNull, &got.Default); err != nil {
@@ -191,7 +191,7 @@ func ValidateStructure(ctx context.Context, q Queryer) error {
 	for k, v := range baselineIndexes {
 		wantIndexes[k] = v
 	}
-	err = eachRow(ctx, q, indexesQuery, func(rows *sql.Rows) error {
+	err = eachRow(ctx, q, baselineTables, indexesQuery, func(rows *sql.Rows) error {
 		var table, name string
 		var usable, plain bool
 		var got index
@@ -223,7 +223,7 @@ func ValidateStructure(ctx context.Context, q Queryer) error {
 	}
 
 	foreignKey := false
-	err = eachRow(ctx, q, constraintsQuery, func(rows *sql.Rows) error {
+	err = eachRow(ctx, q, baselineTables, constraintsQuery, func(rows *sql.Rows) error {
 		var table, name, kind, definition string
 		var validated bool
 		if err := rows.Scan(&table, &name, &kind, &validated, &definition); err != nil {
@@ -254,10 +254,10 @@ func ValidateStructure(ctx context.Context, q Queryer) error {
 	return fmt.Errorf("schema does not match the Results baseline:\n  %s", strings.Join(diffs, "\n  "))
 }
 
-// eachRow runs a catalog query over the baseline tables and calls scan for
+// eachRow runs a catalog query over the supplied tables and calls scan for
 // every row.
-func eachRow(ctx context.Context, q Queryer, query string, scan func(*sql.Rows) error) (err error) {
-	rows, err := q.QueryContext(ctx, query, baselineTables)
+func eachRow(ctx context.Context, q Queryer, tables []string, query string, scan func(*sql.Rows) error) (err error) {
+	rows, err := q.QueryContext(ctx, query, tables)
 	if err != nil {
 		return err
 	}

@@ -41,6 +41,14 @@ func TestRunUsageErrors(t *testing.T) {
 		{[]string{"force", "1", "--repaired"}, "unknown command"},
 		{[]string{"adopt-existing"}, "unknown command"},
 		{[]string{"migrate-up", "--repaired"}, "unknown flag: --repaired"},
+		{[]string{"repair", "--yes"}, "unknown flag"},
+		{[]string{"repair", "1"}, "takes 0 argument"},
+		{[]string{"repair", "--index="}, "non-empty"},
+		{[]string{"migrate-up", "--dry-run"}, "unknown flag"},
+		{[]string{"migrate-to", "1", "--repair-interrupted"}, "unknown flag"},
+		{[]string{"cancel-migration", "42"}, "takes 0 argument"},
+		{[]string{"cancel-migration", "--yes"}, "unknown flag"},
+		{[]string{"status", "--yes"}, "unknown flag"},
 		{[]string{"--bogus", "status"}, "unknown flag: --bogus"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {

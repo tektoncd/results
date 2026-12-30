@@ -16,16 +16,21 @@ package migrations
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -36,6 +41,9 @@ var fileName = regexp.MustCompile(`^(\d+)_([a-z0-9_]+)\.(up|down)\.sql$`)
 // version has exactly one up and one down file and versions are contiguous
 // from 1.
 func TestEmbeddedMigrations(t *testing.T) {
+	if embedded.err != nil {
+		t.Fatal(embedded.err)
+	}
 	entries, err := files.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
@@ -634,5 +642,130 @@ func TestOpenHidesConnString(t *testing.T) {
 	var pe *pgconn.ParseConfigError
 	if !errors.As(err, &pe) {
 		t.Fatalf("error %v does not wrap a *pgconn.ParseConfigError", err)
+	}
+}
+
+func checkRunbook(t *testing.T, r Report) {
+	t.Helper()
+	doc, err := os.ReadFile("../../../../../docs/database-migrations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := regexp.MustCompile(` --index [a-z_][a-z0-9_]*$`).ReplaceAllString(r.Next, " --index <name>")
+	if next == "" {
+		next = `""`
+	}
+	row := regexp.MustCompile("(?m)^\\| `" + regexp.QuoteMeta(r.State) + "` [^\\n]*\\| `" + regexp.QuoteMeta(next) + "` \\|$")
+	if !row.Match(doc) {
+		t.Errorf("runbook missing state %s and next command %s", r.State, r.Next)
+	}
+}
+
+func TestMigrationAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		s            Status
+		legacy, held bool
+		state, next  string
+	}{
+		{Status{}, false, false, "uninitialized-empty", "results-admin migrate-up"},
+		{Status{}, true, false, "uninitialized-legacy", "results-admin migrate-up"},
+		{Status{true, 1, false}, false, false, "clean", "results-admin migrate-up"},
+		{Status{true, 2, false}, false, false, "clean", "results-admin check"},
+		{Status{true, 3, false}, false, false, "ahead", "results-admin check"},
+		{Status{}, false, true, "uninitialized-empty", "results-admin status"},
+		{Status{}, true, true, "uninitialized-legacy", "results-admin status"},
+		{Status{true, 1, false}, false, true, "clean", "results-admin status"},
+		{Status{true, 3, false}, false, true, "ahead", "results-admin status"},
+		{Status{true, 2, true}, false, true, "migrating", "results-admin status"},
+		{Status{true, 2, true}, false, false, "interrupted", "results-admin repair"},
+		{Status{true, 3, true}, false, false, "interrupted", "results-admin status"},
+	} {
+		r := Report{Status: tc.s, Latest: 2}
+		if tc.held {
+			r.Runner = &Runner{PID: 42}
+		}
+		r.advise(tc.legacy)
+		checkRunbook(t, r)
+		if r.State != tc.state || r.Next != tc.next || r.Message == "" {
+			t.Errorf("got %+v, want %s, %s", r, tc.state, tc.next)
+		}
+	}
+}
+
+func TestRunnerDisconnectCheck(t *testing.T) {
+	// Simulate a server without kernel support for client disconnect checks.
+	invalid := &pgconn.PgError{Code: pgerrcode.InvalidParameterValue}
+	denied := &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}
+	for _, tc := range []struct {
+		name                       string
+		idleErr, intervalErr, want error
+	}{
+		{"unsupported interval", nil, invalid, nil},
+		{"permission denied", nil, denied, denied},
+		{"invalid idle timeout", invalid, nil, invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			conn, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			mock.ExpectQuery("SELECT pg_backend_pid").WillReturnRows(
+				sqlmock.NewRows([]string{"pid", "version", "app"}).AddRow(42, 170000, "results-admin/test"))
+			idle := mock.ExpectExec("^SET idle_session_timeout = '5min'; SET idle_in_transaction_session_timeout = '5min'$")
+			if tc.idleErr != nil {
+				idle.WillReturnError(tc.idleErr)
+			} else {
+				idle.WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec("^SET client_connection_check_interval = '10s'$").WillReturnError(tc.intervalErr)
+			}
+			pid, err := configureRunner(t.Context(), conn, "test")
+			if !errors.Is(err, tc.want) || (err == nil && pid != 42) {
+				t.Fatalf("got pid %d, error %v, want %v", pid, err, tc.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&pgconn.PgError{Code: pgerrcode.InsufficientPrivilege}, "ownership"},
+		{&database.Error{OrigErr: &pgconn.PgError{Code: pgerrcode.DiskFull}}, "storage"},
+		{database.Error{OrigErr: &pgconn.PgError{Code: pgerrcode.AdminShutdown}}, "connection"},
+		{&pgconn.PgError{Code: pgerrcode.InvalidPassword}, "credentials"},
+		{&tls.CertificateVerificationError{Err: errors.New("unknown authority")}, "TLS"},
+		{syscall.ECONNRESET, "connection"},
+		{database.Error{OrigErr: io.ErrUnexpectedEOF}, "connection"},
+	} {
+		if got := Diagnostic(fmt.Errorf("database: %w", tc.err)); !strings.Contains(got, tc.want) || strings.Contains(got, "\n") {
+			t.Errorf("Diagnostic(%v)=%q, want one line containing %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestConcurrentIndexConvention(t *testing.T) {
+	for _, stmt := range []string{
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS records_by_uid ON records USING btree (id);",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_idx ON records (id);",
+		"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_idx ON records USING btree (id);",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_idx ON public.records USING btree (id);",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_idx ON records USING btree (id); SELECT 1;",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_idx ON records USING btree (id) WHERE (name = 'a  b');",
+	} {
+		var m migrationSet
+		if err := m.describe(2, stmt); err == nil {
+			t.Errorf("accepted %s", stmt)
+		}
 	}
 }

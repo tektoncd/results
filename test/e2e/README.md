@@ -168,6 +168,33 @@ $ go test -v -count=1 -tags=e2e ./test/e2e/db/...
 The `e2e.sh` script runs these automatically after the main e2e suite; it
 handles port-forwarding and credential wiring via `DB_URL`.
 
+### Disposable PostgreSQL
+
+Tests that interrupt PostgreSQL itself can use `pkg/test/postgres` with
+the `e2e` build tag. The standard Kind installation must be ready first.
+The helper uses the `kind-${KIND_CLUSTER_NAME}` context and ignores `DB_URL`.
+
+```go
+pg := postgres.Start(t)
+dsn := pg.DSN("postgres")
+// Connect and prepare the operation to interrupt.
+pg.Restart(t)
+dsn = pg.DSN("postgres") // Reconnect through the new local port.
+```
+
+`Start` claims the fixed `results-disposable-postgres` namespace and
+registers cleanup with `t.Cleanup`. Each test gets fresh credentials and
+storage. The same PVC survives pod replacement. Run these tests serially
+and avoid `t.Parallel()`. A second owner fails before creating resources
+or registering cleanup. If a test process is killed, check that no test
+still owns the namespace before removing it.
+
+The [test overlay](disposable-postgres/kustomization.yaml) reuses the
+local database component on the same node as the main PostgreSQL pod.
+`IfNotPresent` uses the cached image and permits a pull on a cache miss.
+The integration script starts the restart test alongside the API tests
+and waits for its result before running the regular database suite.
+
 ### Blob log plugin tests
 
 The blob log tests exercise the **supported** log retrieval path: the v1alpha3

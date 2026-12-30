@@ -70,15 +70,17 @@ type Status struct {
 // migrations up to V-1 are complete. For a down migration the dirty row holds
 // the down target, which makes this conservative as well.
 func (s Status) Effective() uint {
+	if !s.Initialized || s.Version < 1 {
+		return 0
+	}
 	v := s.Version
 	if s.Dirty {
 		v--
 	}
-	if !s.Initialized || v < 0 {
-		return 0
-	}
 	return uint(v)
 }
+
+var errInvalidHistory = errors.New("invalid schema migration history")
 
 // ReadStatus reads the migration history using only SELECT statements.
 func ReadStatus(ctx context.Context, q Queryer) (s Status, err error) {
@@ -96,12 +98,15 @@ func ReadStatus(ctx context.Context, q Queryer) (s Status, err error) {
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		if s.Initialized {
-			return s, errors.New("invalid schema migration history: more than one version row")
+			return Status{Initialized: true}, fmt.Errorf("%w: more than one version row", errInvalidHistory)
 		}
 		if err := rows.Scan(&s.Version, &s.Dirty); err != nil {
 			return s, fmt.Errorf("read schema migration history: %w", err)
 		}
 		s.Initialized = true
+		if s.Version < 1 {
+			return s, fmt.Errorf("%w: version %d must be positive", errInvalidHistory, s.Version)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return s, fmt.Errorf("read schema migration history: %w", err)
@@ -136,14 +141,27 @@ func Check(ctx context.Context, db *sql.DB, required uint) (Status, error) {
 		return s, err
 	}
 	if !s.Initialized {
-		var legacy bool
-		if err := tx.QueryRowContext(ctx, "SELECT to_regclass('results') IS NOT NULL").Scan(&legacy); err != nil {
+		legacy, err := hasResultsTables(ctx, tx)
+		if err != nil {
 			return s, fmt.Errorf("check database schema: %w", err)
 		}
 		if legacy {
 			return s, errors.New("database has Results tables but no schema migration history; run `results-admin migrate-up` of this release to adopt and migrate it")
 		}
 		return s, errors.New("database has no schema migration history; run `results-admin migrate-up`")
+	}
+	if s.Dirty && s.Effective() < required {
+		key, err := lockKey(ctx, tx)
+		if err != nil {
+			return s, err
+		}
+		r, err := holder(ctx, tx, key)
+		if err != nil {
+			return s, err
+		}
+		if r != nil {
+			return s, fmt.Errorf("schema version %d is dirty and version %d is required, wait for migration PID %d to finish", s.Version, required, r.PID)
+		}
 	}
 	return s, compatible(s, required)
 }
@@ -153,7 +171,7 @@ func compatible(s Status, required uint) error {
 		return nil
 	}
 	if s.Dirty {
-		return fmt.Errorf("schema version %d is dirty (a migration is running or failed) and version %d is required; wait for `results-admin migrate-up` to finish, or repair the failed migration", s.Version, required)
+		return fmt.Errorf("schema version %d is dirty and version %d is required, run `results-admin repair` with the upgrading release's image, then `results-admin migrate-up`", s.Version, required)
 	}
 	return fmt.Errorf("schema version %d is older than the required version %d; run `results-admin migrate-up` of this release", s.Version, required)
 }

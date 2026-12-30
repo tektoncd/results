@@ -105,7 +105,11 @@ source.
 
 Each release includes the `tekton-results-db-migrate` Job, which creates or
 upgrades the database schema, including databases created by releases without
-versioned migrations. The API server and retention policy agent wait,
-restarting, until it completes. Release notes call out releases whose code
-requires the new schema; for those, run the Job before applying the rest of
-the release. See [Database migrations](database-migrations.md).
+versioned migrations. Use the release's `results-admin` Job for database
+administration. The Job does not retry failed pods. An interrupted migration
+requires [explicit recovery](database-migrations.md#stop-or-recover-a-migration).
+Schedule the Job on a node that can run uninterrupted because a cancelled
+index build must restart from the beginning. The API server and retention
+policy agent restart until their required schema version is available. If
+the release notes say the new code requires a schema upgrade, run the Job
+before applying the rest of the release. See [Database migrations](database-migrations.md).

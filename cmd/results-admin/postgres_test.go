@@ -30,6 +30,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/tektoncd/results/pkg/api/server/db/migrations"
+	batchv1 "k8s.io/api/batch/v1"
+	"sigs.k8s.io/yaml"
 )
 
 // tempDSN returns the settings of a temporary database on the server in
@@ -104,15 +106,8 @@ func TestRequiredVersionOverride(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatalf("status output %q: %v", stdout, err)
 	}
-	want := statusOutput{
-		Status:            migrations.Status{Initialized: true, Version: int(latest)},
-		Effective:         latest,
-		Latest:            latest,
-		Required:          migrations.RequiredSchemaVersion,
-		EffectiveRequired: beyond,
-	}
-	if got != want {
-		t.Fatalf("status = %+v, want %+v", got, want)
+	if got.Status != (migrations.Status{Initialized: true, Version: int(latest)}) || got.Latest != latest || got.Effective != latest || got.Required != migrations.RequiredSchemaVersion || got.EffectiveRequired != beyond || got.State != "clean" {
+		t.Fatalf("unexpected status with override: %+v", got)
 	}
 
 	stdout, _, err = cmd(0, "status")
@@ -172,5 +167,116 @@ func TestRequiredVersionOverrideReloaded(t *testing.T) {
 	}
 	if got.EffectiveRequired != beyond {
 		t.Fatalf("effectiveRequired = %d, want the reloaded override %d", got.EffectiveRequired, beyond)
+	}
+}
+
+func TestRecoveryCommands(t *testing.T) {
+	ctx := t.Context()
+	dsn := tempDSN(t)
+	db, err := migrations.Open(dsn, migrations.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	command := func(ok bool, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, args, &stdout, &stderr, func() settings { return settings{dsn: dsn} })
+		if (err == nil) != ok {
+			t.Fatalf("%v: %v, stderr %s", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+	state := func(want, next string) {
+		t.Helper()
+		var got struct {
+			State, Next, Message string
+			Indexes              []any
+		}
+		if err := json.Unmarshal([]byte(command(true, "status")), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.State != want || got.Next != next || got.Message == "" || got.Indexes == nil {
+			t.Fatalf("status %+v, want %s, %s", got, want, next)
+		}
+	}
+	manifest, err := os.ReadFile("../../config/base/db-migrate.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job batchv1.Job
+	if err := yaml.Unmarshal(manifest, &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 || job.Spec.Template.Spec.RestartPolicy != "Never" {
+		t.Error("the release Job must not retry a cancelled migration")
+	}
+	if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != 86400 {
+		t.Error("standalone Job should retain logs for 24 hours")
+	}
+	args := job.Spec.Template.Spec.Containers[0].Args
+	state("uninitialized-empty", "results-admin migrate-up")
+	command(false, "repair", "--dry-run")
+	command(false, "repair")
+	var absent bool
+	if err := db.QueryRow("SELECT to_regclass('tekton_results_schema_migrations') IS NULL").Scan(&absent); err != nil || !absent {
+		t.Fatalf("empty history changed: %v", err)
+	}
+	command(true, args...)
+	state("clean", "results-admin check")
+	command(false, "repair")
+	command(false, "cancel-migration")
+	command(false, "repair", "--index", "records_pkey")
+	command(false, "repair", "--index", "unknown", "--dry-run")
+	for _, combined := range []bool{false, true} {
+		if _, err := db.Exec("UPDATE tekton_results_schema_migrations SET version=1, dirty=true"); err != nil {
+			t.Fatal(err)
+		}
+		state("interrupted", "results-admin repair")
+		if got := command(true, "repair", "--dry-run"); !strings.Contains(got, "history row") || !strings.Contains(got, "results-admin migrate-up") {
+			t.Fatalf("preview: %s", got)
+		}
+		state("interrupted", "results-admin repair")
+		command(false, args...)
+		state("interrupted", "results-admin repair")
+		if combined {
+			command(true, "migrate-up", "--repair-interrupted")
+		} else {
+			command(true, "repair")
+			state("uninitialized-legacy", "results-admin migrate-up")
+			command(true, args...)
+		}
+		state("clean", "results-admin check")
+	}
+}
+
+func TestInvalidHistory(t *testing.T) {
+	dsn := tempDSN(t)
+	db, err := migrations.Open(dsn, migrations.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	get := func() settings { return settings{dsn: dsn} }
+	if err := run(t.Context(), []string{"migrate-up"}, io.Discard, io.Discard, get); err != nil {
+		t.Fatal(err)
+	}
+	for _, rows := range []string{"(0,true)", "(-1,false)", "(1,false),(2,true)"} {
+		if _, err := db.Exec("TRUNCATE tekton_results_schema_migrations; INSERT INTO tekton_results_schema_migrations VALUES " + rows); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := run(t.Context(), []string{"status"}, &out, io.Discard, get); err != nil {
+			t.Fatal(err)
+		}
+		var got statusOutput
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.State != "invalid-history" || got.Message == "" || got.Next != "" || got.Effective != 0 {
+			t.Fatalf("status for %s: %s, %v", rows, out.String(), err)
+		}
+		for _, args := range [][]string{{"check"}, {"repair"}, {"repair", "--dry-run"}, {"migrate-up", "--repair-interrupted"}, {"migrate-to", "1"}, {"cancel-migration"}} {
+			if err := run(t.Context(), args, io.Discard, io.Discard, get); err == nil {
+				t.Fatalf("%v accepted malformed history %s", args, rows)
+			}
+		}
 	}
 }
