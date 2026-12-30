@@ -23,6 +23,10 @@ set -x;
 
 # cleanup on exit (useful for running locally)
 cleanup() {
+    # Let the disposable database finish cleanup if the main suite exits early.
+    if [ -n "${restart_pid:-}" ]; then
+        wait "${restart_pid}" || true
+    fi
     kind delete cluster || true
 }
 
@@ -63,7 +67,8 @@ run_db_tests() {
     # same server; they never touch the deployed tables.
     if [ "${test_rc}" -eq 0 ]; then
         echo "Running database migration tests..."
-        DB_URL="${DB_URL}" go test -v -count=1 -tags=e2e "${REPO}/pkg/api/server/db/migrations/..." "${REPO}/cmd/results-admin/..." || test_rc=$?
+        # CGO_ENABLED=1 is required because of the -race flag of go test
+        CGO_ENABLED=1 DB_URL="${DB_URL}" go test -v -race -count=1 -tags=e2e "${REPO}/pkg/api/server/db/migrations/..." "${REPO}/cmd/results-admin/..." || test_rc=$?
     fi
     set -x
 
@@ -95,7 +100,12 @@ main() {
         go test -v -count=1 --tags=e2e,e2e_ha -run TestHorizontalScaling ${REPO}/test/e2e/
     else
         ${REPO}/test/e2e/01-install.sh
-        # Build static binaries; otherwise go test complains.
+        # The main PostgreSQL pod is ready and its image is cached. Run the
+        # disposable database tests serially, in parallel with the API tests.
+        CGO_ENABLED=1 timeout 10m go test -v -race -count=1 -parallel=1 \
+            -tags=e2e,migration_restart -run '^TestRestartDuringConcurrentIndex$' \
+            "${REPO}/pkg/api/server/db/migrations" &
+        restart_pid=$!
 
         kubectl patch configmap tekton-results-config-logging -n tekton-pipelines --type='merge' -p='{ "data": {
           "zap-logger-config": "{\n  \"level\": \"debug\",\n  \"development\": false,\n  \"outputPaths\": [\"stdout\"],\n  \"errorOutputPaths\": [\"stderr\"],\n  \"encoding\": \"json\",\n  \"encoderConfig\": {\n    \"timeKey\": \"time\",\n    \"levelKey\": \"level\",\n    \"nameKey\": \"logger\",\n    \"callerKey\": \"caller\",\n    \"messageKey\": \"msg\",\n    \"stacktraceKey\": \"stacktrace\",\n    \"lineEnding\": \"\",\n    \"levelEncoder\": \"\",\n    \"timeEncoder\": \"iso8601\",\n    \"durationEncoder\": \"string\",\n    \"callerEncoder\": \"\"\n  }\n}",
@@ -104,6 +114,9 @@ main() {
         kubectl get pod $(kubectl get pod -o=name -n tekton-pipelines | grep tekton-results-watcher | sed "s/^.\{4\}//") -n tekton-pipelines -o yaml
         go test -v -count=1 --tags=e2e $(go list --tags=e2e ${REPO}/test/e2e/... | grep -v /client | grep -v /db)
         kubectl logs $(kubectl get pod -o=name -n tekton-pipelines | grep tekton-results-watcher | sed "s/^.\{4\}//") -n tekton-pipelines
+
+        wait "${restart_pid}"
+        restart_pid=""
 
         # Postgres DB layer tests
         run_db_tests "${REPO}"

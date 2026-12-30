@@ -42,16 +42,22 @@ the same configuration as the API server (DB_HOST, DB_PORT, DB_NAME, DB_USER,
 DB_PASSWORD, DB_SSLMODE, DB_SSLROOTCERT).
 
 Commands:
-  status                          Print the recorded schema version as JSON.
+  status                          Report schema, runner, indexes and next step as JSON.
   check                           Exit non-zero unless the API server and
                                   retention policy agent can start against
                                   the database, applying
                                   DB_SCHEMA_REQUIRED_VERSION_OVERRIDE like
                                   they do.
-  migrate-up                      Apply all pending migrations. A database
+  migrate-up [--repair-interrupted]
+                                  Recover first if requested and interrupted.
+                                  Apply all pending migrations. A database
                                   created by a release without versioned
                                   migrations is adopted first if its tables
                                   match the baseline definition.
+  repair [--dry-run]              Repair an interrupted migration or preview changes.
+  repair --index <name> [--dry-run]
+                                  Rebuild one missing or invalid managed index.
+  cancel-migration                Cancel an active migration or named index repair.
   migrate-to <version>            Apply migrations up to <version>.
 
 Flags:
@@ -73,7 +79,7 @@ func main() {
 	defer stop()
 	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, func() settings {
 		c := config.Get()
-		return settings{dsn: dsn(c), requiredOverride: c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE}
+		return settings{dsn: dsn(c), release: os.Getenv("RESULTS_RELEASE"), requiredOverride: c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE}
 	})
 	if err == nil {
 		return
@@ -83,6 +89,9 @@ func main() {
 	if errors.As(err, &e) {
 		code = e.code
 	}
+	if advice := migrations.Diagnostic(err); advice != "" {
+		_, _ = fmt.Fprintln(os.Stderr, "results-admin:", advice)
+	}
 	_, _ = fmt.Fprintln(os.Stderr, "results-admin:", err)
 	stop()
 	os.Exit(code) //nolint:gocritic // stop already called
@@ -91,7 +100,8 @@ func main() {
 
 // settings is the part of the configuration results-admin uses.
 type settings struct {
-	dsn string
+	dsn     string
+	release string
 	// requiredOverride is DB_SCHEMA_REQUIRED_VERSION_OVERRIDE, which check and
 	// status apply like the API server and retention policy agent do.
 	requiredOverride uint
@@ -110,14 +120,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, get func(
 	}
 	var o migrations.Options
 	fs.DurationVar(&o.ConnectTimeout, "connect-timeout", 10*time.Second, "timeout for establishing a database connection")
-	// This default suits every migration we have: each one sets its own
-	// lock_timeout, and the value here only bounds the migration lock and the
-	// history reads. A migration that builds an index CONCURRENTLY cannot set
-	// one and must wait without a bound, so adding the first such migration is
-	// also when this default becomes 0 and the migration lock gets a wait
-	// bound of its own — today lock_timeout is the only thing bounding it.
-	// That change is planned; see pkg/api/server/db/migrations/README.md.
-	fs.DurationVar(&o.LockTimeout, "lock-timeout", 30*time.Second, "timeout for each lock wait that a migration file does not set itself, including the migration lock (0 waits forever)")
+	fs.DurationVar(&o.LockTimeout, "lock-timeout", 30*time.Second, "advisory and metadata lock wait limit (0 allows 30s for advisory locks and unlimited metadata waits). Concurrent index operations always have unlimited lock waits")
 	fs.DurationVar(&o.StatementTimeout, "statement-timeout", 0, "timeout for each SQL statement (0 means no timeout)")
 	fs.DurationVar(&o.WaitTimeout, "wait-for-database", 0, "keep retrying for this long while the database is not reachable yet, re-reading the configuration before each retry")
 	o.Logf = func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, "results-admin: "+format+"\n", args...) }
@@ -141,17 +144,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, get func(
 		return usageError("missing command")
 	}
 	cmd := fs.Arg(0)
+	sub := pflag.NewFlagSet("results-admin "+cmd, pflag.ContinueOnError)
+	sub.SetOutput(stderr)
+	var dryRun bool
+	var index string
 	wantArgs := 0
 	switch cmd {
-	case "status", "check", "migrate-up":
+	case "status", "check", "cancel-migration":
+	case "migrate-up":
+		sub.BoolVar(&o.RepairInterrupted, "repair-interrupted", false, "repair an interrupted migration before applying migrations")
+	case "repair":
+		sub.StringVar(&index, "index", "", "repair one applied concurrent index by name")
+		sub.BoolVar(&dryRun, "dry-run", false, "preview repair without changing the database")
 	case "migrate-to":
 		wantArgs = 1
 	default:
 		return usageError("unknown command %q", cmd)
 	}
 
-	sub := pflag.NewFlagSet("results-admin "+cmd, pflag.ContinueOnError)
-	sub.SetOutput(stderr)
 	if err := sub.Parse(fs.Args()[1:]); err != nil {
 		return exitError{2, err}
 	}
@@ -159,31 +169,72 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, get func(
 		return usageError("%s takes %d argument(s), got %d", cmd, wantArgs, sub.NArg())
 	}
 
-	switch cmd {
-	case "status":
-		current = get()
-		return status(ctx, stdout, &current, o)
-	case "check":
-		current = get()
-		return check(ctx, stdout, &current, o)
-	case "migrate-up":
-		s, err := migrations.MigrateUp(ctx, get().dsn, o)
-		return report(stdout, cmd, s, err)
-	case "migrate-to":
-		target, err := strconv.ParseUint(sub.Arg(0), 10, 32)
+	if sub.Changed("index") && index == "" {
+		return usageError("--index requires a non-empty index name")
+	}
+	var target uint64
+	if cmd == "migrate-to" {
+		var err error
+		target, err = strconv.ParseUint(sub.Arg(0), 10, 32)
 		if err != nil || target == 0 {
 			return usageError("invalid version %q", sub.Arg(0))
 		}
-		s, err := migrations.MigrateTo(ctx, get().dsn, o, uint(target))
+	}
+	current = get()
+	o.Release = current.release
+	switch cmd {
+	case "status":
+		return status(ctx, stdout, &current, o)
+	case "check":
+		return check(ctx, stdout, &current, o)
+	case "repair", "cancel-migration":
+		if index != "" {
+			msg, err := migrations.RepairIndex(ctx, current.dsn, o, index, dryRun)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, msg)
+			return err
+		}
+		if cmd == "repair" && !dryRun {
+			_, err := migrations.Repair(ctx, current.dsn, o)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, "Repaired migration history. Run results-admin migrate-up.")
+			return err
+		}
+		db, err := migrations.Connect(ctx, current.dsn, o)
+		if err != nil {
+			return err
+		}
+		defer db.Close() //nolint:errcheck // no pending writes
+		if dryRun {
+			preview, err := migrations.PreviewRepair(ctx, db)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, preview)
+			return err
+		}
+		if err := migrations.CancelMigration(ctx, db); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(stdout, "Cancellation confirmed. Run results-admin status for the next recovery step.")
+		return err
+	case "migrate-up":
+		s, err := migrations.MigrateUp(ctx, current.dsn, o)
+		return report(stdout, cmd, s, err)
+	case "migrate-to":
+		s, err := migrations.MigrateTo(ctx, current.dsn, o, uint(target))
 		return report(stdout, cmd, s, err)
 	}
 	return nil
 }
 
 type statusOutput struct {
-	migrations.Status
+	migrations.Report
 	Effective uint `json:"effective"`
-	Latest    uint `json:"latest"`
 	// Required is the version this release requires.
 	Required uint `json:"required"`
 	// EffectiveRequired is the version the API server and retention policy
@@ -202,20 +253,15 @@ func status(ctx context.Context, w io.Writer, cfg *settings, o migrations.Option
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	required := migrations.RequiredVersion(cfg.requiredOverride, o.Logf)
-	s, err := migrations.ReadStatus(ctx, db)
-	if err != nil {
-		return err
-	}
-	latest, err := migrations.Latest()
+	s, err := migrations.Observe(ctx, db)
 	if err != nil {
 		return err
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(statusOutput{
-		Status:            s,
+		Report:            s,
 		Effective:         s.Effective(),
-		Latest:            latest,
 		Required:          migrations.RequiredSchemaVersion,
 		EffectiveRequired: required,
 	})

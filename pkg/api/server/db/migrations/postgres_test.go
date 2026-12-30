@@ -158,6 +158,13 @@ func TestMigrateUp(t *testing.T) {
 	if want := (Status{Initialized: true, Version: int(latest)}); s != want {
 		t.Fatalf("status = %+v, want %+v", s, want)
 	}
+	// A table missed by SQL discovery would be invisible to build monitoring.
+	var unobserved string
+	if err := db.QueryRowContext(ctx, `SELECT coalesce(string_agg(tablename, ', '), '')
+ FROM pg_tables WHERE schemaname=current_schema() AND tablename<>$1
+ AND NOT (tablename=ANY($2))`, migrationsTable, embedded.tables).Scan(&unobserved); err != nil || unobserved != "" {
+		t.Fatalf("unobserved migration tables %q: %v", unobserved, err)
+	}
 	if _, err := MigrateUp(ctx, dsn, opts); err != nil {
 		t.Fatalf("second migrate-up: %v", err)
 	}
@@ -353,6 +360,12 @@ func TestCheckDirty(t *testing.T) {
 
 	_, err = MigrateTo(ctx, dsn, opts, latest)
 	wantErr(t, err, "is dirty")
+	_, err = Repair(ctx, dsn, opts)
+	wantErr(t, err, "upgrading release")
+	o := opts
+	o.RepairInterrupted = true
+	_, err = MigrateUp(ctx, dsn, o)
+	wantErr(t, err, "upgrading release")
 	s, err := ReadStatus(ctx, db)
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +384,11 @@ func TestReadStatusMultipleRows(t *testing.T) {
 	exec(t, db, fmt.Sprintf("INSERT INTO %s VALUES (99, false)", migrationsTable))
 	_, err := Check(ctx, db, RequiredSchemaVersion)
 	wantErr(t, err, "more than one version row")
+	r, err := Observe(ctx, db)
+	if err != nil || r.State != "invalid-history" || r.Next != "" {
+		t.Fatalf("unexpected advice: %+v, %v", r, err)
+	}
+	checkRunbook(t, r)
 }
 
 // upMigrations returns every embedded up migration in version order.
@@ -433,7 +451,7 @@ SELECT string_agg(entry, E'\n' ORDER BY entry) FROM (
       JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema()
     UNION ALL
     SELECT format('constraint %s on %s %s', conname, conrelid::regclass, pg_get_constraintdef(oid))
-      FROM pg_constraint WHERE connamespace = current_schema()::regnamespace
+      FROM pg_constraint WHERE connamespace = (SELECT oid FROM pg_namespace WHERE nspname=current_schema())
 ) entries`
 	var s sql.NullString
 	if err := db.QueryRow(q).Scan(&s); err != nil {
@@ -753,6 +771,10 @@ func TestLockGuardIsEffective(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var writerPID int
+	if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&writerPID); err != nil {
+		t.Fatal(err)
+	}
 	const ddl = "ALTER TABLE results ADD COLUMN IF NOT EXISTS lock_guard_probe jsonb;"
 	start := time.Now()
 	_, err = runner.ExecContext(ctx, "SET LOCAL lock_timeout = '1s';\n"+ddl)
@@ -764,6 +786,8 @@ func TestLockGuardIsEffective(t *testing.T) {
 	if elapsed > 30*time.Second {
 		t.Errorf("guarded DDL gave up after %s, want about the 1s it set", elapsed)
 	}
+
+	assertWriter(t, runnerDB, writerPID, "results")
 
 	// The guard does not outlive the file: the next migration on this
 	// connection must not inherit it.
@@ -791,6 +815,7 @@ func TestLockGuardIsEffective(t *testing.T) {
 	case waited < 2*time.Second:
 		t.Fatalf("unguarded DDL gave up after %s (%v), want it to keep waiting", waited, err)
 	}
+	assertWriter(t, blocker, writerPID, "results")
 }
 
 // A dirty baseline can mean that its transaction rolled back or that it
@@ -806,6 +831,8 @@ func TestDirtyBaseline(t *testing.T) {
 			}
 			if outcome == "rolled back" {
 				exec(t, db, "DROP TABLE records", "DROP TABLE results")
+			} else {
+				exec(t, db, "INSERT INTO results (parent, id, name) VALUES ('ns', '1', 'r')")
 			}
 			exec(t, db, "UPDATE "+migrationsTable+" SET dirty = true")
 
@@ -827,13 +854,23 @@ func TestDirtyBaseline(t *testing.T) {
 			if err != nil || exists != (outcome == "committed") {
 				t.Fatalf("Results tables after retry: exist=%t, err=%v", exists, err)
 			}
+			if s, err := Repair(ctx, dsn, opts); err != nil || s.Initialized {
+				t.Fatalf("repair: %+v %v", s, err)
+			}
+			if _, err := MigrateUp(ctx, dsn, opts); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := db.QueryRow("SELECT count(*) FROM results").Scan(&n); err != nil || (n == 1) != (outcome == "committed") {
+				t.Fatalf("baseline rows %d: %v", n, err)
+			}
 		})
 	}
 }
 
 func TestLockTimeout(t *testing.T) {
 	ctx := context.Background()
-	dsn, _ := tempDB(t)
+	dsn, db := tempDB(t)
 
 	// Hold the migration lock as a concurrent results-admin would.
 	holderDB, err := Open(dsn, opts)
@@ -849,6 +886,10 @@ func TestLockTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	r, err := Observe(ctx, db)
+	if err != nil || r.Runner == nil {
+		t.Fatalf("missing lock holder: %+v %v", r, err)
+	}
 	short := opts
 	short.LockTimeout = 500 * time.Millisecond
 	start := time.Now()
@@ -858,6 +899,8 @@ func TestLockTimeout(t *testing.T) {
 		t.Fatalf("lock wait took %s, want bounded by lock_timeout", d)
 	}
 
+	wantErr(t, err, strconv.Itoa(r.Runner.PID))
+	assertHolder(t, db, r.Runner.PID)
 	if err := holder.Unlock(); err != nil {
 		t.Fatal(err)
 	}

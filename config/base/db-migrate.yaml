@@ -26,8 +26,9 @@ metadata:
   labels:
     app.kubernetes.io/name: tekton-results-db-migrate
 spec:
-  backoffLimit: 6
-  ttlSecondsAfterFinished: 21600
+  # Leave failed or cancelled migrations for the administrator to inspect.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       annotations:
@@ -52,6 +53,10 @@ spec:
           image: ko://github.com/tektoncd/results/cmd/results-admin
           args: ["--wait-for-database=10m", "migrate-up"]
           env:
+            - name: RESULTS_RELEASE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['app.kubernetes.io/version']
             - name: DB_USER
               valueFrom:
                 secretKeyRef:

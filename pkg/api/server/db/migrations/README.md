@@ -14,7 +14,10 @@ this file is about changing the schema.
 |---|---|
 | `NNN_name.up.sql`, `NNN_name.down.sql` | Migrations, embedded with `go:embed` and applied in order by [golang-migrate](https://github.com/golang-migrate/migrate) through its `pgx/v5` driver. `001_baseline` is the schema that GORM AutoMigrate created in earlier releases. |
 | `migrations.go` | `RequiredSchemaVersion`, the `tekton_results_schema_migrations` reader and the compatibility check (`Check`, `CheckAtStartup`). Read-only; never creates or locks anything. |
-| `admin.go` | `MigrateUp`, `MigrateTo`, connection handling and the advisory lock that serialises runners. Adoption of a legacy database happens here. |
+| `admin.go`, `session.go` | Connection handling, migration lock, adoption and stepping forward through embedded SQL. |
+| `state.go` | Read-only lock, history, index and progress observations. |
+| `repair.go`, `cancel.go` | Recovery checks, preview, cleanup and controlled cancellation. |
+| `diagnostics.go` | PostgreSQL errors and operator guidance. |
 | `structure.go` | The expected shape of the baseline tables, used to adopt a legacy database. Frozen; see below. |
 | `migrations_test.go` | Layout, lint and unit tests, no database needed. |
 | `postgres_test.go` | Tests against a real PostgreSQL (`-tags=e2e`, `DB_URL`). |
@@ -27,77 +30,127 @@ this file is about changing the schema.
   a simple query; PostgreSQL executes a multi-statement simple query as one
   implicit transaction, so a file is rolled back as a whole on error.
 - A dirty row at version `N` can mean the SQL is running, rolled back or
-  committed before the runner could record success. Both `migrate-up` and
-  `migrate-to` refuse to change this history. Keep migrations idempotent so
+  committed before the runner could record success. Plain `migrate-up` and
+  `migrate-to` refuse dirty history. Keep migrations idempotent so
   recovery can replay the file even if it already committed.
 - The **effective version** used by the startup check is `version` when
   clean and `version - 1` when dirty, so code never depends on a migration
   that has not completed.
-- Only one runner migrates at a time (golang-migrate advisory lock, bounded
-  by `--lock-timeout`).
+- Before marking a concurrent index migration dirty, `heldLock.SetVersion`
+  checks for a conflicting object. After the build it verifies the definition
+  and validity before recording success. This catches a same-name object
+  skipped by `IF NOT EXISTS`. With clean history,
+  `repair --index <name>` reuses the original SQL for one applied index,
+  verifies the result and leaves migration history intact.
+- The release Job runs `migrate-up` with `backoffLimit: 0`. Cancelling a
+  migration leaves the Job failed and history dirty.
+  Use a separate Job for explicit recovery with `migrate-up --repair-interrupted`
+  or `repair` followed by `migrate-up`. Status and `repair --dry-run` only
+  read the database. Actual repair checks again
+  under lock, removes confirmed invalid indexes and restores the previous
+  version with the driver. For version 1, `database.NilVersion` removes the
+  row so the runner creates or adopts the baseline.
+
+### Session lifetime and cancellation
+
+A single PostgreSQL session owns the lock, history writes and SQL. All
+Results Jobs use the key from `database.GenerateAdvisoryLockId` with the
+current database, current schema and Results history table. The pgx adapter
+locks during construction, so acquire the outer lock before handing that
+same session to the adapter. A private single-connection pool refuses
+replacement connections. PostgreSQL permits nested locks on the same
+session. `heldLock` keeps each `Steps(1)` inside the outer lock.
+
+The acquisition context uses `--lock-timeout` or a 30-second fallback when
+SQL lock waits are unlimited. Cancellation between files stops the loop.
+On SIGTERM a separate connection repeatedly requests `pg_cancel_backend`
+while the original runner holds the lock and is active. A signal can reach
+a short setup statement just before the driver starts a build. Each attempt
+has its own timeout and retries stop when the operation returns.
+The lock is released when the session ends. PostgreSQL 14+
+checks for client disconnects every ten seconds where supported. Detection
+depends on the kernel noticing a closed socket. A network partition may
+take longer. The runner sets a five-minute idle-in-transaction timeout
+and, on PostgreSQL 14+, a five-minute idle session timeout. Neither limits
+the duration of an active statement. Avoid long waits between statements
+on the runner, including work delegated to the observer.
+
+During a named index repair, history stays clean. Only the concurrent
+drop and rebuild carry a leading SQL comment identifying the repair.
+`cancel-migration` checks the tagged index against this release's applied
+migrations and rechecks the holder, session, active statement and history
+before signalling it. After the lock is released, check that history is
+unchanged and the repair did not finish in the meantime. If PostgreSQL
+hides the statement or tag, cancellation fails safely.
+
+The JSON `state` is derived from history and the granted lock. Operator
+conditions can map `migrating` to Progressing and `interrupted` to Degraded
+with `message` and `next`. Visibility of activity details depends on the role.
+Keep liveness independent of progress, elapsed time and Job logs.
+
+### Future projection status
+
+Keep projection progress separate from SQL migration history. Each typed
+projection name (for example `metadata_v1` or `labels_v1`) identifies one
+row. A `generation` fences checkpoint and verification writes. A nullable
+`verified_at` gates readers for that generation. A JSONB `state` carries
+the algorithm version, cursor, counts, failures, barrier and report.
+Derive liveness from the projection's session lock. Omit leases, heartbeat
+columns and persisted running states. The backfill migration will introduce
+this storage and its commands. Schema compatibility alone cannot activate
+projection-dependent reads.
 
 ### Each file states how long it may block
 
-`lock_timeout` bounds how long a statement waits to *acquire* a lock, not how
-long it runs. The two kinds of migration need opposite values, and the
-connection cannot supply both:
+`--lock-timeout` limits the advisory lock wait and metadata lock waits.
+Standalone repair always tries the advisory lock immediately. SQL files
+follow two rules.
 
-- `CREATE INDEX CONCURRENTLY` waits for concurrent transactions to finish,
-  twice, and those waits are lock waits. Under a `lock_timeout` the build
-  aborts as soon as one other session is older than the timeout, after
-  however many hours it had already spent, and leaves an `INVALID` index
-  that `IF NOT EXISTS` then skips on every retry. It must wait without a
-  bound. Elapsed time is not a useful signal either: the same migration
-  takes seconds on a new installation and hours on an old one.
-- Ordinary DDL takes `ACCESS EXCLUSIVE`. If it queues behind one slow
-  session, every query on the table queues behind it, so it must give up
-  quickly and be retried.
+1. Put each `CREATE INDEX CONCURRENTLY` in its own file as the only
+   statement. A build may wait for transactions to finish even after
+   hours of work. A timeout can leave an invalid index. The runner sets
+   `lock_timeout = 0` on the locked session in a separate statement before
+   the build and restores the session default before recording success.
+   Concurrent index removal and reconstruction also use unlimited lock
+   waits. An explicit statement timeout still applies.
+2. Start every other up migration with `SET LOCAL lock_timeout = '30s';`
+   or a shorter positive limit. Ordinary DDL can queue application queries
+   behind an exclusive lock request. Bounding the wait allows a later
+   retry. The setting expires with the file's implicit transaction.
 
-So the file decides, not the runner:
+`TestMigrationsDeclareLockPolicy` checks these rules. The PostgreSQL tests
+cover index builds waiting for writers, cancellation, recovery and bounded
+ordinary DDL. For the first real concurrent index, verify its definition
+and recovery on each supported PostgreSQL version and update release
+notes. An eviction loses build progress.
 
-1. A migration that builds an index `CONCURRENTLY` is **exactly that one
-   statement**. PostgreSQL rejects `CONCURRENTLY` inside a transaction block,
-   including the implicit one, with SQLSTATE `25001` before doing any work,
-   so such a file cannot set `lock_timeout` and does not need to — it
-   inherits the connection's.
-2. Every other up migration **begins with `SET LOCAL lock_timeout = '30s';`**.
-   `SET LOCAL` inside the file's implicit transaction applies to the
-   statements that follow and ends with the file, so it cannot leak into the
-   next migration on the same connection.
+### Concurrent index SQL format
 
-`TestMigrationsDeclareLockPolicy` checks that each file says which of the two
-it is, and the PostgreSQL tests prove that the server behaves as assumed.
+Each embedded up file for a concurrent build supplies the version, name,
+table, expected definition and SQL for replay. For example:
 
-### Before adding the first `CONCURRENTLY` migration
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS tekton_results_records_by_uid ON records
+USING btree (object_uid) WHERE (object_uid IS NOT NULL);
+```
 
-No migration builds an index yet. The first one that does is also the first
-that can run for hours, and three things that are fine today stop being fine
-at that moment. This work is planned; do not add a `CONCURRENTLY` migration
-without it.
+Use the exact header above with unqualified lowercase identifiers.
+Reserve the `tekton_results_` prefix for managed concurrent indexes.
+The loader enforces this convention. Existing baseline indexes keep
+their original names.
 
-1. **The connection's `lock_timeout` must become `0`.** The runner still
-   defaults to `--lock-timeout 30s`, which is right for the DDL we have and
-   wrong for an index build: it would abort the build in one of its waits,
-   hours in, leaving an `INVALID` index behind. The migration advisory lock
-   needs a wait bound of its own at the same time, because `lock_timeout` is
-   currently the only thing bounding it and golang-migrate acquires it on a
-   context that cannot be cancelled.
-2. **The documented wait is too short.** `docs/database-migrations.md` tells
-   operators to run `kubectl wait job/tekton-results-db-migrate
-   --timeout=10m`, and `--timeout=30m` in the pre-upgrade recipe. A healthy
-   build can exceed both, so the documented command would report failure on a
-   migration that is working. Raise them, and say in the release notes that
-   the Job runs for as long as the build takes — including that it holds off
-   autovacuum on that table meanwhile.
-3. **Interrupting a build does not currently work.** `migrate-up` blocks for
-   the whole statement — PostgreSQL has no asynchronous submission, and the
-   runner must stay to release the advisory lock and record the result — but
-   cancellation is only checked *between* migrations, and `statement_timeout`
-   is `0`. Deleting the Job's pod therefore means SIGTERM, grace period,
-   SIGKILL, and a backend that keeps building and keeps holding the advisory
-   lock until it next writes to a socket nobody is reading. Recovery also has
-   to drop the `INVALID` index before re-running, which `IF NOT EXISTS` will
-   not do for you.
+The suffix starting at `USING` must match PostgreSQL's `pg_get_indexdef` output,
+including the access method, spacing, ordering and predicate parentheses.
+The supported B-tree and GIN forms allow letters, digits, underscores,
+parentheses, commas and whitespace. Whitespace between tokens may wrap.
+Put any `--` comments before the statement. Use a unique name and end with
+one semicolon. Other concurrent forms require extending the checks first.
+
+The runner asks PostgreSQL to quote the actual schema name and disables
+`quote_all_identifiers` on its own connections for consistent comparisons.
+The baseline adoption checks stay frozen. Start each new table declaration
+on its own line with `CREATE TABLE IF NOT EXISTS <name> (` so catalog
+inspection also covers later tables. Test new tables with a live build.
 
 ## Adding a migration
 
@@ -215,3 +268,14 @@ existing `.sql` file
   behaviour of the previous release's code against the new schema.
 - CI runs both, plus the end-to-end install which waits for the
   `tekton-results-db-migrate` Job.
+
+The `recovery_test.go` fixtures use the production runner against temporary
+databases and test cancellation in child processes. The restart test uses
+[disposable PostgreSQL in Kind](../../../../../test/e2e/README.md#disposable-postgresql).
+It ignores `DB_URL` and replaces only the disposable pod. Run it from the
+repository root after installing Results in the Kind cluster.
+
+```sh
+KIND_CLUSTER_NAME=tekton-results CGO_ENABLED=1 go test -v -race -count=1 -parallel=1 \
+  -tags=e2e,migration_restart -run '^TestRestartDuringConcurrentIndex$' ./pkg/api/server/db/migrations
+```
