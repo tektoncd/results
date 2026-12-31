@@ -77,7 +77,8 @@ Deletes old data from the database based on configured retention policies.
 (e.g., Loki, Blob storage such as GCS/S3, Splunk) for log retrieval.
 Logs are read from the external log store, not stored in the Results database.
 
-**Database migrations**: See `tools/postgres-migrate/`.
+**Database migrations** are configured through `DB_ENABLE_AUTO_MIGRATION` in the
+[API server guide](../cmd/api/README.md#variables).
 
 ---
 
