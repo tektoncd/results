@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package sqlite provides sqlite-specific error checking. This is
-// purposefully broken out from the rest of the errors package so that we can
-// isolate go-sqlite3's cgo dependency away from the main MySQL based library
-// to simplify our testing + deployment.
+// Package sqlite provides SQLite-specific error checking and keeps go-sqlite3's
+// cgo dependency separate from the shared database error handling.
 package sqlite
 
 import (
