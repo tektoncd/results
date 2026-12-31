@@ -21,10 +21,27 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	pb "github.com/tektoncd/results/proto/v1alpha2/results_go_proto"
 	"github.com/tektoncd/results/test/performance/generator"
+	"github.com/tektoncd/results/test/performance/metrics"
 )
+
+func TestRunTimedDeadlineMatchesMeasurementWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const duration = time.Minute
+	var deadline time.Time
+	total := runTimed(ctx, 1, duration, func(ctx context.Context, _, _ int, _ *metrics.MetricSet) {
+		deadline, _ = ctx.Deadline()
+		cancel()
+	})
+
+	if want := total.StartTime().Add(duration); !deadline.Equal(want) {
+		t.Errorf("worker deadline = %v, want %v", deadline, want)
+	}
+}
 
 func testRunConfig() *RunConfig {
 	return &RunConfig{

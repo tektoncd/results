@@ -76,13 +76,6 @@ func runTimed(ctx context.Context, concurrency int, duration time.Duration, fn t
 		concurrency = 1
 	}
 
-	runCtx := ctx
-	if duration > 0 {
-		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, duration)
-		defer cancel()
-	}
-
 	total := metrics.NewMetricSet()
 	sets := make([]*metrics.MetricSet, concurrency)
 	for i := range sets {
@@ -90,6 +83,13 @@ func runTimed(ctx context.Context, concurrency int, duration time.Duration, fn t
 	}
 
 	total.Start()
+	runCtx := ctx
+	if duration > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithDeadline(ctx, total.StartTime().Add(duration))
+		defer cancel()
+	}
+
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
