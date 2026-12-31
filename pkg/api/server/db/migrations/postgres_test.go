@@ -908,3 +908,221 @@ func TestLockTimeout(t *testing.T) {
 		t.Fatalf("migrate-up after the lock is released: %v", err)
 	}
 }
+
+// recordMetadataColumns is the contract of 002_record_k8s_metadata: the
+// Kubernetes metadata projection columns on records, each with the type
+// format_type reports for it. Every one of them is nullable and carries no
+// default, because nothing populates them in this release.
+var recordMetadataColumns = map[string]string{
+	"api_group":            "text",
+	"api_version":          "text",
+	"kind":                 "text",
+	"namespace":            "text",
+	"object_name":          "text",
+	"object_uid":           "text",
+	"cluster_created_time": "timestamp with time zone",
+	"cluster_updated_time": "timestamp with time zone",
+	"cluster_deleted_time": "timestamp with time zone",
+	"owner_uids":           "text[]",
+}
+
+// recordMetadataColumnDiffs reports every way the records table departs from
+// recordMetadataColumns: a missing column, a different type, NOT NULL, or a
+// default expression. It returns the problems rather than failing, so that a
+// caller can assert either that there are none or that a particular column is
+// named. Only a failure to read the catalog is fatal.
+func recordMetadataColumnDiffs(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	const q = `
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+       coalesce(pg_get_expr(d.adbin, d.adrelid), '')
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+ WHERE n.nspname = current_schema() AND c.relname = 'records'
+   AND a.attnum > 0 AND NOT a.attisdropped`
+	rows, err := db.Query(q)
+	if err != nil {
+		t.Fatalf("read records columns: %v", err)
+	}
+	defer rows.Close()
+	type column struct {
+		typ     string
+		notNull bool
+		def     string
+	}
+	got := map[string]column{}
+	for rows.Next() {
+		var name string
+		var c column
+		if err := rows.Scan(&name, &c.typ, &c.notNull, &c.def); err != nil {
+			t.Fatalf("read records columns: %v", err)
+		}
+		got[name] = c
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read records columns: %v", err)
+	}
+
+	names := make([]string, 0, len(recordMetadataColumns))
+	for name := range recordMetadataColumns {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	var diffs []string
+	for _, name := range names {
+		want := recordMetadataColumns[name]
+		c, ok := got[name]
+		if !ok {
+			diffs = append(diffs, fmt.Sprintf("records.%s: missing, want %s", name, want))
+			continue
+		}
+		if c.typ != want {
+			diffs = append(diffs, fmt.Sprintf("records.%s: type %s, want %s", name, c.typ, want))
+		}
+		if c.notNull {
+			diffs = append(diffs, fmt.Sprintf("records.%s: NOT NULL, want nullable", name))
+		}
+		if c.def != "" {
+			diffs = append(diffs, fmt.Sprintf("records.%s: default %s, want none", name, c.def))
+		}
+	}
+	return diffs
+}
+
+// TestRecordMetadataColumns pins the column contract of the projection
+// migration, that it leaves existing rows alone, and that the structural
+// check still accepts the schema: ValidateStructure tolerates extra nullable
+// columns, which is what makes an additive migration on a baseline table
+// acceptable at all.
+func TestRecordMetadataColumns(t *testing.T) {
+	ctx := context.Background()
+	dsn, db := tempDB(t)
+	if _, err := MigrateTo(ctx, dsn, opts, 1); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db,
+		"INSERT INTO results (parent, id, name) VALUES ('ns', '1', 'r')",
+		"INSERT INTO records (parent, result_id, result_name, id, name, data) VALUES ('ns', '1', 'r', '2', 'rec', '{}')",
+	)
+	if _, err := MigrateUp(ctx, dsn, opts); err != nil {
+		t.Fatal(err)
+	}
+	if diffs := recordMetadataColumnDiffs(t, db); len(diffs) > 0 {
+		t.Errorf("column contract:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	// `results-admin check --structural` must still accept the schema.
+	if err := ValidateStructure(ctx, db); err != nil {
+		t.Error(err)
+	}
+	// No backfill: the pre-existing row reads NULL for every new column.
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM records WHERE api_group IS NULL AND api_version IS NULL
+		AND kind IS NULL AND namespace IS NULL AND object_name IS NULL AND object_uid IS NULL
+		AND cluster_created_time IS NULL AND cluster_updated_time IS NULL
+		AND cluster_deleted_time IS NULL AND owner_uids IS NULL`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("unprojected rows = %d, %v; want the existing row left NULL", n, err)
+	}
+}
+
+// TestRecordMetadataColumnsIncompatibleExisting documents what an operator who
+// added a column of the same name out of band gets: a migration that succeeds
+// without touching it.
+func TestRecordMetadataColumnsIncompatibleExisting(t *testing.T) {
+	ctx := context.Background()
+	dsn, db := tempDB(t)
+	if _, err := MigrateTo(ctx, dsn, opts, 1); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db, "ALTER TABLE records ADD COLUMN kind integer")
+	// ADD COLUMN IF NOT EXISTS matches on name only, so the migration skips
+	// this column and still succeeds. Out-of-band schema edits are
+	// unsupported; SRVKP-13138 owns the check that matters.
+	if _, err := MigrateUp(ctx, dsn, opts); err != nil {
+		t.Fatalf("migrate-up over a conflicting column: %v", err)
+	}
+	diffs := recordMetadataColumnDiffs(t, db)
+	if !strings.Contains(strings.Join(diffs, "\n"), "kind") {
+		t.Errorf("diffs = %v, want a mismatch on kind", diffs)
+	}
+}
+
+// TestRecordMetadataColumnsOlderWriter checks the rule that makes the
+// migration additive: an API server of the previous release keeps writing
+// results and records against the migrated schema, the rows it writes leave
+// the projection columns NULL, and that release's retention policy agent
+// still deletes records by deleting their result through the foreign key.
+//
+// The stand-in for such a binary is today's resultsdb.Record, which carries
+// no projection fields. Once SRVKP-13138 adds them to db.Record, this test
+// stops representing a pre-migration binary and must either pin an explicit
+// old-shape struct or be deleted.
+func TestRecordMetadataColumnsOlderWriter(t *testing.T) {
+	ctx := context.Background()
+	// Both paths reach version 2 and must behave identically: a database
+	// created by this release's migrations, and one created by GORM in a
+	// release before versioned migrations and adopted as the baseline.
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dsn string)
+	}{
+		{"fresh", func(*testing.T, string) {}},
+		{"adopted", func(t *testing.T, dsn string) { gormSchema(t, dsn) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn, db := tempDB(t)
+			tc.setup(t, dsn)
+			if _, err := MigrateUp(ctx, dsn, opts); err != nil {
+				t.Fatal(err)
+			}
+			if diffs := recordMetadataColumnDiffs(t, db); len(diffs) > 0 {
+				t.Fatalf("column contract:\n  %s", strings.Join(diffs, "\n  "))
+			}
+
+			gdb, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if sqlDB, err := gdb.DB(); err == nil {
+					sqlDB.Close()
+				}
+			})
+			if err := gdb.Create(&resultsdb.Result{Parent: "ns", ID: "1", Name: "r"}).Error; err != nil {
+				t.Fatalf("older writer creating a Result: %v", err)
+			}
+			if err := gdb.Create(&resultsdb.Record{
+				Parent: "ns", ResultID: "1", ResultName: "r", ID: "2", Name: "rec", Data: []byte("{}"),
+			}).Error; err != nil {
+				t.Fatalf("older writer creating a Record: %v", err)
+			}
+
+			// The Record above carries a zero-valued Result association, as
+			// the API server's own writes do. GORM must skip it rather than
+			// save it: a saved one inserts a second result whose primary key
+			// is a pair of empty strings, which the NOT NULL columns accept,
+			// and which every other assertion here would miss. The record
+			// count below ignores it, and the cascade check deletes it.
+			var n int
+			if err := db.QueryRow("SELECT count(*) FROM results").Scan(&n); err != nil || n != 1 {
+				t.Fatalf("results rows = %d, %v; want only the one the writer created", n, err)
+			}
+
+			if err := db.QueryRow(`SELECT count(*) FROM records WHERE api_group IS NULL AND api_version IS NULL
+				AND kind IS NULL AND namespace IS NULL AND object_name IS NULL AND object_uid IS NULL
+				AND cluster_created_time IS NULL AND cluster_updated_time IS NULL
+				AND cluster_deleted_time IS NULL AND owner_uids IS NULL`).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("unprojected rows = %d, %v; want the written row left NULL", n, err)
+			}
+
+			// The previous release's retention policy agent deletes results
+			// and relies on the cascade to remove their records.
+			exec(t, db, "DELETE FROM results")
+			if err := db.QueryRow("SELECT count(*) FROM records").Scan(&n); err != nil || n != 0 {
+				t.Fatalf("records after deleting results = %d, %v; want the cascade to remove it", n, err)
+			}
+		})
+	}
+}

@@ -50,8 +50,55 @@ func TestMigrations_DeployedSchema(t *testing.T) {
 	}
 }
 
-// TestMigrations_MetadataColumns will verify the text[] metadata columns
-// and GIN indexes.
+// TestMigrations_MetadataColumns verifies the Kubernetes metadata projection
+// columns on the schema the tekton-results-db-migrate Job produced, which is
+// the only place that proves the migration reached a real cluster. The
+// columns are nullable projections of records.data and nothing populates them
+// yet, so only their presence and type are checked here.
 func TestMigrations_MetadataColumns(t *testing.T) {
-	t.Skip("metadata columns not yet implemented")
+	// The expectations are deliberately duplicated from the migrations
+	// package's own tests: its helpers are unexported and must stay that way.
+	columns := []struct {
+		name     string
+		wantType string
+	}{
+		{"api_group", "text"},
+		{"api_version", "text"},
+		{"kind", "text"},
+		{"namespace", "text"},
+		{"object_name", "text"},
+		{"object_uid", "text"},
+		{"cluster_created_time", "timestamp with time zone"},
+		{"cluster_updated_time", "timestamp with time zone"},
+		{"cluster_deleted_time", "timestamp with time zone"},
+		{"owner_uids", "text[]"},
+	}
+
+	for _, c := range columns {
+		t.Run(c.name, func(t *testing.T) {
+			var gotType string
+			err := rawDB.Raw(`
+				SELECT format_type(a.atttypid, a.atttypmod)
+				FROM   pg_attribute a
+				JOIN   pg_class c ON c.oid = a.attrelid
+				JOIN   pg_namespace n ON n.oid = c.relnamespace
+				WHERE  n.nspname = 'public'
+				  AND  c.relname = 'records'
+				  AND  a.attname = ?
+				  AND  a.attnum > 0
+				  AND  NOT a.attisdropped`,
+				c.name,
+			).Scan(&gotType).Error
+
+			if err != nil {
+				t.Fatalf("query failed: %v", err)
+			}
+			if gotType == "" {
+				t.Fatalf("column records.%s not found in public schema", c.name)
+			}
+			if gotType != c.wantType {
+				t.Errorf("column records.%s: want type %q, got %q", c.name, c.wantType, gotType)
+			}
+		})
+	}
 }
