@@ -86,6 +86,41 @@ func TestPrintProto_Tab(t *testing.T) {
 				{"a", "tacocat", ts.String(), ts.String()},
 			},
 		},
+		{
+			m: &pb.ListResultsResponse{
+				Results: []*pb.Result{{
+					Name:       "a",
+					CreateTime: timestamppb.New(ts),
+					UpdateTime: timestamppb.New(ts),
+				}},
+				NextPageToken: "tok",
+			},
+			want: [][]string{
+				{"Name", "Start", "Update"},
+				{"a", ts.String(), ts.String()},
+				{},
+				{"NextPageToken: tok"},
+			},
+		},
+		{
+			m: &pb.ListRecordsResponse{
+				Records: []*pb.Record{{
+					Name:       "a",
+					CreateTime: timestamppb.New(ts),
+					UpdateTime: timestamppb.New(ts),
+					Data: &pb.Any{
+						Type: "tacocat",
+					},
+				}},
+				NextPageToken: "tok",
+			},
+			want: [][]string{
+				{"Name", "Type", "Start", "Update"},
+				{"a", "tacocat", ts.String(), ts.String()},
+				{},
+				{"NextPageToken: tok"},
+			},
+		},
 	} {
 		t.Run(fmt.Sprintf("%T", tc.m), func(t *testing.T) {
 			// Dump output to buffer
