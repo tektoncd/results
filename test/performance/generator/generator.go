@@ -50,6 +50,9 @@ type Config struct {
 	UIDs UIDPartition
 	// ChildTaskRuns clamps the per-PipelineRun child count (template may narrow it).
 	ChildTaskRuns IntRange
+	// RecordUpdates is the deterministic number of UpdateRecord calls after the
+	// initial PipelineRun Record is created.
+	RecordUpdates IntRange
 }
 
 // Generator materializes deterministic Instances from a Config and TemplateSet.
@@ -72,6 +75,7 @@ type Instance struct {
 	RecordName   string
 	ChildRecords []string
 	Labels       map[string]string
+	UpdateCount  int
 }
 
 // New returns a Generator. If ts is nil the built-in template set is used.
@@ -81,6 +85,12 @@ func New(cfg Config, ts *TemplateSet) (*Generator, error) {
 	}
 	if len(cfg.Namespaces) == 0 {
 		return nil, fmt.Errorf("at least one namespace is required")
+	}
+	if cfg.RecordUpdates.Min <= 0 {
+		cfg.RecordUpdates.Min = 1
+	}
+	if cfg.RecordUpdates.Max < cfg.RecordUpdates.Min {
+		cfg.RecordUpdates.Max = cfg.RecordUpdates.Min
 	}
 	if ts == nil {
 		var err error
@@ -128,14 +138,15 @@ func (g *Generator) At(index int) (*Instance, error) {
 	recordName := record.FormatName(resultName, uid)
 
 	inst := &Instance{
-		Index:      index,
-		UID:        uid,
-		Namespace:  ns,
-		TemplateID: tmpl.ID,
-		Outcome:    outcome,
-		ResultName: resultName,
-		RecordName: recordName,
-		Labels:     labels,
+		Index:       index,
+		UID:         uid,
+		Namespace:   ns,
+		TemplateID:  tmpl.ID,
+		Outcome:     outcome,
+		ResultName:  resultName,
+		RecordName:  recordName,
+		Labels:      labels,
+		UpdateCount: valueForIndex(g.cfg.RecordUpdates, index),
 	}
 
 	inst.PipelineRun = g.buildPipelineRun(tmpl, inst, start)
@@ -146,6 +157,13 @@ func (g *Generator) At(index int) (*Instance, error) {
 	}
 
 	return inst, nil
+}
+
+func valueForIndex(values IntRange, index int) int {
+	if values.Max <= values.Min {
+		return values.Min
+	}
+	return values.Min + index%(values.Max-values.Min+1)
 }
 
 // Stream yields every instance deterministically in index order.

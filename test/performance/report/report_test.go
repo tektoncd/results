@@ -115,6 +115,88 @@ func TestReportRequiredKeys(t *testing.T) {
 	}
 }
 
+func TestValidate(t *testing.T) {
+	metricSet := metrics.NewMetricSet()
+	metricSet.Start()
+	metricSet.Observe("create_record", time.Millisecond, nil)
+	metricSet.Stop()
+	rep := New(
+		Meta{
+			GitCommit:      "abc123",
+			DatasetVersion: "seed-v1",
+			DatasetHash:    "hash",
+			Tier:           "tier1",
+			Mode:           "load",
+			StartedAt:      time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
+		},
+		Config{Count: 1, Concurrency: 1},
+		metricSet.Snapshot(),
+	)
+	if err := Validate(rep); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	expectedError := *rep
+	expectedError.Metrics = Metrics{
+		TotalOps:    1,
+		TotalErrors: 1,
+		ByOp: map[string]OpReport{
+			"create_record": {Count: 1, Errors: 1, ExitCodes: map[string]int64{"PermissionDenied": 1}},
+		},
+	}
+	if err := Validate(&expectedError, "PermissionDenied"); err != nil {
+		t.Fatalf("Validate(expected error) = %v", err)
+	}
+	if err := Validate(&expectedError); err == nil {
+		t.Fatal("Validate() accepted an unexpected operation error")
+	}
+	overBudget := expectedError
+	overBudget.Metrics = Metrics{
+		TotalOps:    2,
+		TotalErrors: 2,
+		ByOp: map[string]OpReport{
+			"create_record": {Count: 2, Errors: 2, ExitCodes: map[string]int64{"PermissionDenied": 2}},
+		},
+	}
+	if err := Validate(&overBudget, "PermissionDenied"); err == nil {
+		t.Fatal("Validate() treated an expected error code as an unlimited allowance")
+	}
+	if err := Validate(&overBudget, "PermissionDenied", "PermissionDenied"); err != nil {
+		t.Fatalf("Validate(exact error budget) = %v", err)
+	}
+
+	for name, mutate := range map[string]func(*Report){
+		"schema":            func(r *Report) { r.SchemaVersion = "0" },
+		"mode":              func(r *Report) { r.Meta.Mode = "compliance" },
+		"identity":          func(r *Report) { r.Meta.DatasetHash = "" },
+		"start time":        func(r *Report) { r.Meta.StartedAt = "invalid" },
+		"config":            func(r *Report) { r.Config.Count = 0 },
+		"operation metrics": func(r *Report) { r.Metrics.ByOp = nil },
+		"no operations":     func(r *Report) { r.Metrics.TotalOps = 0 },
+		"total errors":      func(r *Report) { r.Metrics.TotalErrors = 1 },
+		"operation errors": func(r *Report) {
+			r.Metrics.ByOp = map[string]OpReport{
+				"create_record": {Count: 1, Errors: 1, ExitCodes: map[string]int64{"Unknown": 1}},
+			}
+		},
+		"hidden error code": func(r *Report) {
+			r.Metrics.ByOp = map[string]OpReport{
+				"create_record": {Count: 1, ExitCodes: map[string]int64{"Unavailable": 1}},
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := *rep
+			invalid.Meta = rep.Meta
+			invalid.Config = rep.Config
+			invalid.Metrics = rep.Metrics
+			mutate(&invalid)
+			if err := Validate(&invalid); err == nil {
+				t.Fatal("Validate() succeeded, want error")
+			}
+		})
+	}
+}
+
 func TestReportSeedLoadMetrics(t *testing.T) {
 	for _, tt := range []struct {
 		name    string

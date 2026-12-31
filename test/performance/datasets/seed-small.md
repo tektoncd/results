@@ -14,7 +14,7 @@ baseline.
 | RNG seed         | 42     | `--seed 42`    |
 | Namespaces       | 50     | `--namespaces 50` |
 | Child TaskRuns   | 2–15   | `--child-min 2 --child-max 15` |
-| Dataset version  | `seed-small-v4` | `--dataset-version seed-small-v4` |
+| Dataset version  | `seed-small-v5` | `--dataset-version seed-small-v5` |
 
 The `--child-min`/`--child-max` flags are the outer clamp. The effective
 per-PipelineRun child count is narrowed by the selected template: the default
@@ -27,22 +27,23 @@ Reproduce the golden definition with no cluster:
 
 ```bash
 go run ./test/performance/benchmark dataset \
-  --count 1000 --seed 42 --namespaces 50 --dataset-version seed-small-v4 > /tmp/seed-small.json
+  --count 1000 --seed 42 --namespaces 50 --dataset-version seed-small-v5 > /tmp/seed-small.json
 ```
 
 ## Golden fingerprint
 
 | Field                | Expected value                                                     |
 | -------------------- | ----------------------------------------------------------------- |
-| `content_hash`       | `e4e707dbbae0f81b929277f3eee2b8037a692b4f1f0414fce526d30ab852b8c8` |
+| `content_hash`       | `fe96e4413ad0b48868cbead7751548f6e145bbcbbe8a07beda4643979da0b8f1` |
 | PipelineRun records  | 1000                                                              |
 | TaskRun records      | 3028                                                            |
 | Total records        | 4028                                                            |
 
-The content hash covers only the generated objects (UIDs, namespaces, labels,
-outcomes, timestamps), never wall-clock metadata, so it is stable across runs and
-machines. `bench load --verify` recomputes it and asserts the loaded record
-counts match this definition.
+The content hash covers the generated objects and their deterministic update
+counts (UIDs, namespaces, labels, outcomes, timestamps, and write lifecycle),
+never wall-clock metadata, so it is stable across runs and machines. `bench
+load --verify` recomputes it and asserts the loaded record counts match this
+definition.
 
 ## Distributions
 
