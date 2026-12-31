@@ -134,6 +134,32 @@ jobs:
         working-directory: ${{ github.workspace }}/src/github.com/tektoncd/results
         run: ./test/presubmit-tests.sh --build-tests
 
+  db-migrations:
+    name: Database Migrations
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: ${{ github.workspace }}/src/github.com/tektoncd/results
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Released migrations may already be applied to user databases, so they
+      # must never change. Fixes go into a new migration.
+      - name: Check published migrations are unchanged
+        if: ${{ github.event_name == 'pull_request' }}
+        working-directory: ${{ github.workspace }}/src/github.com/tektoncd/results
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=$(git diff --name-only --diff-filter=DMRT "${BASE_SHA}...HEAD" -- 'pkg/api/server/db/migrations/*.sql')
+          if [ -n "${changed}" ]; then
+            echo "::error::Existing migration files must not be modified, renamed or deleted; add a new migration instead:"
+            echo "${changed}"
+            exit 1
+          fi
+
   ci-summary:
     name: CI summary
     if: ${{ always() && !inputs.skip-ci-summary }}
@@ -141,6 +167,7 @@ jobs:
       - unit-tests
       - integration-tests
       - build-tests
+      - db-migrations
     runs-on: ubuntu-latest
     steps:
       - name: Check job results

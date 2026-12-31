@@ -76,6 +76,14 @@ for service_account in "${service_accounts[@]}"; do
     echo "Created ${SA_TOKEN_PATH}/$service_account"
 done
 
+echo "Waiting for database schema migrations..."
+# The Job waits up to 10 minutes for the database (--wait-for-database=10m)
+# before migrating, so allow for that plus the migration itself.
+kubectl wait job "tekton-results-db-migrate" --namespace="tekton-pipelines" --for="condition=complete" --timeout="900s" || {
+    kubectl logs job/tekton-results-db-migrate --namespace="tekton-pipelines" --all-containers || true
+    exit 1
+}
+
 if [ "$MODE" = "ha" ]; then
     echo "Waiting for Tekton Results pods..."
     # The watcher and API run with multiple replicas in HA mode, so wait on
@@ -93,6 +101,6 @@ if [ "$MODE" = "ha" ]; then
 else
     echo "Waiting for deployments to be ready..."
     kubectl wait pod "tekton-results-postgres-0" --namespace="tekton-pipelines" --for="condition=Ready" --timeout="120s"
-    kubectl wait deployment "tekton-results-api" --namespace="tekton-pipelines" --for="condition=available" --timeout="120s"
+    kubectl wait deployment "tekton-results-api" --namespace="tekton-pipelines" --for="condition=available" --timeout="300s"
     kubectl wait deployment "tekton-results-watcher" --namespace="tekton-pipelines" --for="condition=available" --timeout="120s"
 fi

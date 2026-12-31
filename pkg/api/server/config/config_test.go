@@ -15,7 +15,10 @@
 package config
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/spf13/viper"
 )
 
 func TestAuthCacheDefaults(t *testing.T) {
@@ -29,6 +32,62 @@ func TestAuthCacheDefaults(t *testing.T) {
 	}
 	if got := v.GetString("AUTH_CACHE_NEGATIVE_TTL"); got != "1m" {
 		t.Fatalf("AUTH_CACHE_NEGATIVE_TTL default = %q, want 1m", got)
+	}
+}
+
+// TestSchemaRequiredVersionOverrideFromEnv covers a configuration file that
+// predates the setting, which an installation upgraded without replacing its
+// ConfigMap has. The value must survive Unmarshal, not just Get.
+func TestSchemaRequiredVersionOverrideFromEnv(t *testing.T) {
+	t.Setenv("DB_SCHEMA_REQUIRED_VERSION_OVERRIDE", "7")
+
+	v := newViper()
+	v.AutomaticEnv()
+	var c Config
+	if err := v.Unmarshal(&c); err != nil {
+		t.Fatal(err)
+	}
+	if c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE != 7 {
+		t.Errorf("override = %d, want 7 from the environment", c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE)
+	}
+
+	// Why the default in newViper is load-bearing: Unmarshal fills only the
+	// keys Viper has registered, and AutomaticEnv registers none. Without it
+	// the setting is dropped silently, while Get still reports it — which is
+	// what makes the omission easy to miss.
+	bare := viper.New()
+	bare.AutomaticEnv()
+	var dropped Config
+	if err := bare.Unmarshal(&dropped); err != nil {
+		t.Fatal(err)
+	}
+	if dropped.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE != 0 {
+		t.Errorf("unregistered key unmarshalled to %d; the default in newViper may no longer be needed",
+			dropped.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE)
+	}
+	if got := bare.GetUint("DB_SCHEMA_REQUIRED_VERSION_OVERRIDE"); got != 7 {
+		t.Errorf("Get on an unregistered key = %d, want 7", got)
+	}
+}
+
+func TestSchemaRequiredVersionOverrideDefault(t *testing.T) {
+	var c Config
+	if err := newViper().Unmarshal(&c); err != nil {
+		t.Fatal(err)
+	}
+	if c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE != 0 {
+		t.Errorf("override default = %d, want 0 (the release's own required version)", c.DB_SCHEMA_REQUIRED_VERSION_OVERRIDE)
+	}
+}
+
+func TestWarningsAutoMigration(t *testing.T) {
+	v := newViper()
+	if got := warnings(v); len(got) != 0 {
+		t.Errorf("warnings = %q, want none", got)
+	}
+	v.Set("DB_ENABLE_AUTO_MIGRATION", "true")
+	if got := warnings(v); len(got) != 1 || !strings.Contains(got[0], "DB_ENABLE_AUTO_MIGRATION") {
+		t.Errorf("warnings = %q, want one about DB_ENABLE_AUTO_MIGRATION", got)
 	}
 }
 
