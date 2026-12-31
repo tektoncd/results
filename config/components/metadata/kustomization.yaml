@@ -42,4 +42,8 @@ labels:
         create: true
         group: apps
         kind: StatefulSet
+      - path: spec/template/metadata/labels
+        create: true
+        group: batch
+        kind: Job
 namePrefix: tekton-results-

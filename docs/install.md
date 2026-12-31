@@ -100,3 +100,16 @@ kubectl apply -f https://infra.tekton.dev/tekton-releases/results/previous/${REL
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for how to install Tekton Results from
 source.
+
+## Database schema
+
+Each release includes the `tekton-results-db-migrate` Job, which creates or
+upgrades the database schema, including databases created by releases without
+versioned migrations. Use the release's `results-admin` Job for database
+administration. The Job does not retry failed pods. An interrupted migration
+requires [explicit recovery](database-migrations.md#stop-or-recover-a-migration).
+Schedule the Job on a node that can run uninterrupted because a cancelled
+index build must restart from the beginning. The API server and retention
+policy agent restart until their required schema version is available. If
+the release notes say the new code requires a schema upgrade, run the Job
+before applying the rest of the release. See [Database migrations](database-migrations.md).
